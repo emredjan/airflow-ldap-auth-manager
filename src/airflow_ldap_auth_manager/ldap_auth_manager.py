@@ -6,6 +6,7 @@ Key notes:
   `filter_authorized_menu_items`, `is_authorized_asset[_alias]`, `is_authorized_backfill`,
   `is_authorized_pool`, `is_authorized_variable`, and `is_authorized_custom_view`.
 * LDAP authentication via ldap3.
+* Supports both search-then-bind and direct bind modes.
 * JWT cookie handoff per Airflow 3 spec (`_token`, not httponly, secure if https).
 * Group→role mapping for admin/editor/viewer.
 """
@@ -108,15 +109,30 @@ class LdapClient:
         """Initialise server pool and cached configuration values."""
         uris = [uri.strip() for uri in conf.get("ldap_auth_manager", "server_uri").split(",")]
 
+        # Direct bind mode configuration
+        self._bind_mode = conf.get(
+            "ldap_auth_manager", "bind_mode", fallback="search"
+        ).lower()
+        self._bind_dn_template = conf.get(
+            "ldap_auth_manager", "bind_dn_template", fallback=None
+        )
+
+        # Service account (only for search mode)
         self._bind_dn = _get_sensitive("ldap_auth_manager", "bind_dn")
         self._bind_pw = _get_sensitive("ldap_auth_manager", "bind_password")
 
+        # User search configuration
         bases_raw = conf.get("ldap_auth_manager", "user_search_base", fallback="")  # can be 1 or many
         self._user_bases = _listify_bases(bases_raw)
-        if not self._user_bases:
-            raise ValueError("ldap_auth_manager.user_search_base must be set to at least one DN")
 
-        # self._user_base = conf.get("ldap_auth_manager", "user_search_base")
+        # In search mode, user_search_base is required
+        if self._bind_mode == "search" and not self._user_bases:
+            raise ValueError("ldap_auth_manager.user_search_base must be set in search mode")
+
+        # In direct mode, bind_dn_template is required
+        if self._bind_mode == "direct" and not self._bind_dn_template:
+            raise ValueError("ldap_auth_manager.bind_dn_template must be set in direct mode (e.g., 'uid={username},ou=users,dc=example,dc=com')")
+
         self._user_filter_tpl = conf.get(
             "ldap_auth_manager",
             "user_search_filter",
@@ -183,8 +199,115 @@ class LdapClient:
 
         return conn
 
-    def authenticate(self, username: str, password: str) -> Optional[AuthenticatedUserData]:
-        """Authenticate a user by binding with their DN and password."""
+    def _authenticate_direct_bind(self, username: str, password: str) -> Optional[AuthenticatedUserData]:
+        """
+        Direct bind mode: construct DN from template and bind directly.
+        No service account needed for authentication.
+        """
+        if not self._bind_dn_template:
+            log.error("Direct bind mode requires bind_dn_template to be configured")
+            return None
+
+        # Construct user DN from template
+        user_dn = self._bind_dn_template.format(username=username)
+
+        if self._debug_logging:
+            log.info(f"LDAP direct bind attempt: dn={user_dn}")
+
+        # Try to bind with user credentials
+        auto_bind = AUTO_BIND_TLS_BEFORE_BIND if self._start_tls else AUTO_BIND_NO_TLS
+
+        try:
+            user_conn = Connection(
+                self._servers,
+                user=user_dn,
+                password=password,
+                auto_bind=auto_bind,
+            )
+        except Exception as e:
+            if self._debug_logging:
+                log.info(f"LDAP direct bind failed for {user_dn}: {e}")
+            return None
+
+        # Get user attributes using the user's own connection
+        attrs = {}
+        try:
+            # Search for the user's own entry to get attributes
+            flt = self._user_filter_tpl.format(username=username)
+            entry = None
+            for base in self._user_bases:
+                if user_conn.search(
+                    search_base=base,
+                    search_filter=flt,
+                    search_scope=SUBTREE,
+                    attributes=ALL_ATTRIBUTES,
+                ):
+                    entry = user_conn.entries[0]
+                    break
+
+            if not entry:
+                user_conn.unbind()
+                return None
+
+            attrs = entry.entry_attributes_as_dict
+
+        except Exception as e:
+            if self._debug_logging:
+                log.warning(f"Could not retrieve user attributes: {e}")
+
+        # Extract username and email
+        username_attr = attrs.get(self._username_attr)
+        if isinstance(username_attr, list):
+            norm_username = username_attr[0] if username_attr else username
+        else:
+            norm_username = username_attr or username
+
+        email_attr = attrs.get(self._email_attr)
+        if isinstance(email_attr, list):
+            email = email_attr[0] if email_attr else None
+        else:
+            email = email_attr
+
+        # Get groups using user's connection (no service account needed)
+        groups: list[str] = []
+        if self._group_base:
+            try:
+                member_attr = self._group_member_attr
+                member_filters = [
+                    f"({member_attr}={user_dn})",
+                    f"({member_attr}={username})",
+                ]
+                flt = f"(|{''.join(member_filters)})"
+
+                user_conn.search(
+                    search_base=self._group_base,
+                    search_filter=flt,
+                    search_scope=SUBTREE,
+                    attributes=["cn"],
+                )
+                for e in user_conn.entries:
+                    groups.append(str(e.cn))
+
+                if self._debug_logging:
+                    log.info(f"LDAP direct bind groups for {norm_username}: {groups}")
+            except Exception as e:
+                if self._debug_logging:
+                    log.warning(f"Could not retrieve groups: {e}")
+
+        user_conn.unbind()
+
+        return {
+            "dn": user_dn,
+            "attrs": attrs,
+            "username": norm_username,
+            "email": email,
+            "groups": groups,
+        }
+
+    def _authenticate_search_bind(self, username: str, password: str) -> Optional[AuthenticatedUserData]:
+        """
+        Search-then-bind mode: use service account to find user, then bind as user.
+        """
         with self._service_conn() as svc:
             flt = self._user_filter_tpl.format(username=username)
             entry = None
@@ -199,6 +322,7 @@ class LdapClient:
                     break
 
             if not entry:
+                svc.unbind()
                 return None
 
             user_dn = entry.entry_dn
@@ -207,6 +331,7 @@ class LdapClient:
         if self._debug_logging:
             log.info(f"LDAP user search matched base={base!r} dn={user_dn!r}")
 
+        # Verify password by binding as user
         try:
             with Connection(self._servers, user=user_dn, password=password, auto_bind=True):
                 pass
@@ -230,6 +355,11 @@ class LdapClient:
                 for e in svc2.entries:
                     groups.append(str(e.cn))
 
+                svc2.unbind()
+
+                if self._debug_logging:
+                    log.info(f"LDAP search-bind groups for {username}: {groups}")
+
         username_attr = attrs.get(self._username_attr)
         if isinstance(username_attr, list):
             norm_username = username_attr[0] if username_attr else username
@@ -249,6 +379,18 @@ class LdapClient:
             "email": email,
             "groups": groups,
         }
+
+    def authenticate(
+        self, username: str, password: str
+    ) -> Optional[AuthenticatedUserData]:
+        """Authenticate a user using configured bind mode (direct or search)."""
+        if self._bind_mode == "direct":
+            return self._authenticate_direct_bind(username, password)
+        elif self._bind_mode == "search":
+            return self._authenticate_search_bind(username, password)
+        else:
+            log.error(f"Unknown bind_mode: {self._bind_mode}")
+            return None
 
 
 # -----------------------------

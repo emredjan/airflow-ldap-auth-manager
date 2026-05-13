@@ -75,6 +75,8 @@ Add a section for the LDAP auth manager (adjust to your environment):
 ```ini
 [ldap_auth_manager]
 server_uri = ldaps://ldap1.example.com:636,ldaps://ldap2.example.com:636
+bind_mode = search # search or direct
+bind_dn_template = {username}@example.com # only for direct bind mode
 bind_dn =
 bind_password =
 bind_dn_secret = secret/path/to/airflow/variable/for/bind_dn
@@ -133,6 +135,25 @@ Restart the api-server after changes.
 # Variable: AIRFLOW__LDAP_AUTH_MANAGER__SERVER_URI
 #
 server_uri = ldaps://ldap1.example.com:636,ldaps://ldap2.example.com:636
+
+# Defines the LDAP authentication mode.
+# - `direct`: Performs a direct bind using the user's credentials. This mode 
+#   avoids using a service account for initial discovery.
+# - `search`: First connects using a service account (bind_dn) to search 
+#   for the user's DN, then attempts to bind with the discovered DN and user password.
+#
+# Variable: AIRFLOW__LDAP_AUTH_MANAGER__BIND_MODE
+#
+bind_mode = search
+
+# Template used to construct the LDAP bind DN for direct binding.
+# This allows the manager to authenticate the user directly against the LDAP 
+# server without a preliminary search via a service account.
+# Use `{username}` as a placeholder for the login name.
+#
+# Variable: AIRFLOW__LDAP_AUTH_MANAGER__BIND_DN_TEMPLATE
+#
+bind_dn_template = {username}@example.com
 
 # Name of the Airflow Variable that contains the LDAP bind DN (service account).
 # The Variable is resolved through the configured Secrets Backend (e.g. Vault, AWS SM, etc.).
