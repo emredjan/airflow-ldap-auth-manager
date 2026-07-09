@@ -87,6 +87,16 @@ class LdapUser(BaseUser):
     username: str | None = None
     email: str | None = None
     groups: list[str] = field(default_factory=list)
+    
+    @override
+    def get_id(self) -> str:
+        """Return the unique identifier for the user (required by FastAPI)."""
+        return self.user_id
+
+    @override
+    def get_name(self) -> str:
+        """Return the username for the user (required by FastAPI)."""
+        return self.username or self.user_id
 
 
 class Role(IntEnum):
