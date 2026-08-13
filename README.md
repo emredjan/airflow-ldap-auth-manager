@@ -1,6 +1,3 @@
-> [!NOTE]
-> The code in this repository is written with the help of AI (specifically, ChatGPT 5), including this README (lazy, I know). Although I tried my best to streamline and validate most of it, there may still be some intricacies that need to be sorted out.
-
 # Airflow LDAP Auth Manager
 
 A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users against **LDAP/Active Directory** and maps LDAP groups to Airflow roles (**admin / editor / viewer**). It supports redundant LDAP servers, secure transport (LDAPS or StartTLS), and secret indirection for bind credentials via Airflow’s **Secrets Backend** (Variables).
@@ -25,7 +22,7 @@ A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users a
 
 - **Python:** 3.12+
 - **Airflow:** 3.1+ (Auth Manager interface & SDK)
-- **Libraries:** `ldap3`, `fastapi`, `jinja2` (`fastapi` & `jinja2` is likely installed already as Airflow dependencies)
+- **Libraries:** `ldap3`, `fastapi`, `jinja2` (`fastapi` & `jinja2` is likely installed already as Airflow dependencies), `urllib`, `jwt`
 - **Optional (recommended):** a Secrets Backend (Vault, AWS Secrets Manager, GCP SM, Azure KV) configured for Airflow Variables
 
 ## Installation

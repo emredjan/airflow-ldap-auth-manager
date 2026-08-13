@@ -1,5 +1,5 @@
 """
-LdapAuthManager for Apache Airflow 3.1+
+LdapAuthManager for Apache Airflow 3
 
 Key notes:
 * Implements all abstract methods from BaseAuthManager, including
@@ -15,17 +15,20 @@ import re
 import ssl
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Optional, TypedDict, override
-
+from urllib.parse import parse_qs, urlencode, urlparse
+import jwt
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader
-from ldap3 import (ALL, ALL_ATTRIBUTES, AUTO_BIND_NO_TLS,
+from ldap3 import (ALL, AUTO_BIND_NO_TLS,
                    AUTO_BIND_TLS_BEFORE_BIND, ROUND_ROBIN, SUBTREE, Connection,
                    Server, ServerPool, Tls)
+from ldap3.utils.conv import escape_filter_chars
 
 from airflow.api_fastapi.auth.managers.base_auth_manager import (
     COOKIE_NAME_JWT_TOKEN, BaseAuthManager, ResourceMethod)
@@ -52,11 +55,18 @@ def _get_sensitive(section: str, key: str) -> str | None:
     # 1) Secret indirection via Variables/secret backend
     secret_name = conf.get(section, f"{key}_secret", fallback=None)
     if secret_name:
-        val = Variable.get(secret_name, default=None)
+        val = Variable.get(secret_name, default_var=None)
         if val:
             return val
     # 2) Plaintext fallback from airflow.cfg
     return conf.get(section, key, fallback=None)
+
+
+def _first_value(val: Any) -> Any:
+    """Return the first item of a list-valued LDAP attribute, else the value itself."""
+    if isinstance(val, list):
+        return val[0] if val else None
+    return val
 
 
 def _listify_bases(val: str | None) -> list[str]:
@@ -88,6 +98,19 @@ class LdapUser(BaseUser):
     email: str | None = None
     groups: list[str] = field(default_factory=list)
 
+    def get_id(self) -> str:
+        """Return the stable unique identifier (the LDAP DN)."""
+        return self.user_id
+
+    def get_name(self) -> str:
+        """Return a human-readable name used e.g. for a DAG run's triggering user.
+
+        Airflow records this via ``user.get_name()`` (see dag_run route
+        ``triggering_user_name=user.get_name()``). Prefer the username, then
+        email, then fall back to the DN so this is never blank.
+        """
+        return self.username or self.email or self.user_id
+
 
 class Role(IntEnum):
     """Simple role ladder used for authorization checks."""
@@ -116,7 +139,6 @@ class LdapClient:
         if not self._user_bases:
             raise ValueError("ldap_auth_manager.user_search_base must be set to at least one DN")
 
-        # self._user_base = conf.get("ldap_auth_manager", "user_search_base")
         self._user_filter_tpl = conf.get(
             "ldap_auth_manager",
             "user_search_filter",
@@ -137,7 +159,12 @@ class LdapClient:
             tls = None
             if use_ssl or self._start_tls:
                 # ``Tls`` handles certificate verification; disable only when explicitly requested.
-                tls = Tls(validate=ssl.CERT_REQUIRED if self._verify_ssl else ssl.CERT_NONE, version=ssl.PROTOCOL_TLS)
+                # PROTOCOL_TLS_CLIENT negotiates the highest protocol and refuses TLS < 1.2 by
+                # default, avoiding the insecure SSLv3/TLS1.0/1.1 that PROTOCOL_TLS would allow.
+                tls = Tls(
+                    validate=ssl.CERT_REQUIRED if self._verify_ssl else ssl.CERT_NONE,
+                    version=ssl.PROTOCOL_TLS_CLIENT,
+                )
             servers.append(Server(uri, use_ssl=use_ssl, get_info=ALL, tls=tls))
 
         self._servers = ServerPool(servers, pool_strategy=ROUND_ROBIN)
@@ -185,17 +212,29 @@ class LdapClient:
 
     def authenticate(self, username: str, password: str) -> Optional[AuthenticatedUserData]:
         """Authenticate a user by binding with their DN and password."""
+        # Reject empty credentials up front. LDAP servers commonly treat a bind with a
+        # valid DN and an empty password as a successful *anonymous* bind, which would
+        # let anyone log in as any user. Guard against that here.
+        if not username or not password:
+            return None
+
+        # Escape user-supplied input before it is placed into an LDAP search filter to
+        # prevent LDAP injection (e.g. a username of ``*`` matching every entry).
+        safe_username = escape_filter_chars(username)
+
         with self._service_conn() as svc:
-            flt = self._user_filter_tpl.format(username=username)
+            flt = self._user_filter_tpl.format(username=safe_username)
             entry = None
+            matched_base = None
             for base in self._user_bases:
                 if svc.search(
                     search_base=base,
                     search_filter=flt,
                     search_scope=SUBTREE,
-                    attributes=ALL_ATTRIBUTES,
+                    attributes=[self._username_attr, self._email_attr],
                 ):
                     entry = svc.entries[0]
+                    matched_base = base
                     break
 
             if not entry:
@@ -204,48 +243,44 @@ class LdapClient:
             user_dn = entry.entry_dn
             attrs = entry.entry_attributes_as_dict
 
-        if self._debug_logging:
-            log.info(f"LDAP user search matched base={base!r} dn={user_dn!r}")
+            if self._debug_logging:
+                log.info(f"LDAP user search matched base={matched_base!r} dn={user_dn!r}")
 
-        try:
-            with Connection(self._servers, user=user_dn, password=password, auto_bind=True):
-                pass
-        except Exception:
-            return None
+            # Bind as the user to verify their password. Honour start_tls so the user's password is never sent over an unencrypted channel.
+            # Resolve group memberships on the same service connection.
+            user_auto_bind = AUTO_BIND_TLS_BEFORE_BIND if self._start_tls else AUTO_BIND_NO_TLS
+            try:
+                with Connection(self._servers, user=user_dn, password=password, auto_bind=user_auto_bind):
+                    pass
+            except Exception:
+                return None
 
-        groups: list[str] = []
-        if self._group_base:
-            with self._service_conn() as svc2:
+            groups: list[str] = []
+            if self._group_base:
                 member_attr = self._group_member_attr
                 # Some directories store either the DN or the username in the member attribute,
                 # so we query for both forms in a single OR filter.
-                member_filters = [f"({member_attr}={user_dn})", f"({member_attr}={username})"]
-                flt = f"(|{''.join(member_filters)})"
-                svc2.search(
+                member_filters = [
+                    f"({member_attr}={escape_filter_chars(user_dn)})",
+                    f"({member_attr}={safe_username})",
+                ]
+                grp_flt = f"(|{''.join(member_filters)})"
+                svc.search(
                     search_base=self._group_base,
-                    search_filter=flt,
+                    search_filter=grp_flt,
                     search_scope=SUBTREE,
                     attributes=["cn"],
                 )
-                for e in svc2.entries:
+                for e in svc.entries:
                     groups.append(str(e.cn))
 
-        username_attr = attrs.get(self._username_attr)
-        if isinstance(username_attr, list):
-            norm_username = username_attr[0] if username_attr else username
-        else:
-            norm_username = username_attr or username
-
-        email_attr = attrs.get(self._email_attr)
-        if isinstance(email_attr, list):
-            email = email_attr[0] if email_attr else None
-        else:
-            email = email_attr
+        username_val = _first_value(attrs.get(self._username_attr)) or username
+        email = _first_value(attrs.get(self._email_attr))
 
         return {
             "dn": user_dn,
             "attrs": attrs,
-            "username": norm_username,
+            "username": username_val,
             "email": email,
             "groups": groups,
         }
@@ -289,6 +324,11 @@ class Policy:
         """Return ``True`` if ``groups`` map to a role >= ``min_role``."""
         return self.role_for(groups) >= min_role
 
+    def relevant_groups(self, groups: Iterable[str]) -> list[str]:
+        # Return only the user's groups that map to an Airflow role.
+        configured = self.admin_groups | self.editor_groups | self.viewer_groups
+        return [g for g in (groups or []) if g.lower() in configured]
+
     # kept for readability if you want to use them elsewhere
     def is_admin(self, groups: Iterable[str]) -> bool:
         """Return ``True`` when ``groups`` grant administrator privileges."""
@@ -324,9 +364,12 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
     # --- Authentication surface ---
     @override
     def get_url_login(self, **kwargs) -> str:
-        """Return the login URL including the ``next`` redirect parameter."""
-        next_url = kwargs.get("next", "/")
-        return f"/auth/login?next={next_url}"
+        """Return the login URL.
+        """
+        next_url = kwargs.get("next")
+        if next_url and next_url != "/":
+            return "/auth/login?" + urlencode({"next": next_url})
+        return "/auth/login"
 
     def get_url_logout(self) -> Optional[str]:
         """Return the auth manager logout endpoint."""
@@ -352,48 +395,52 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             groups=list(data.get("groups") or []),
         )
 
-    @override
-    async def get_user_from_token(self, token: str) -> LdapUser | None:
-        """Decode ``token`` and return a user only if policy permits."""
-        import jwt
-        from jwt import (ExpiredSignatureError, InvalidAudienceError,
-                         InvalidSignatureError, InvalidTokenError)
-
+    @staticmethod
+    def _jwt_config() -> tuple[str | None, str, str | None, str | None]:
+        """Return the shared JWT settings: (secret, algorithm, audience, issuer)."""
         secret = conf.get("api_auth", "jwt_secret")
-        if not secret:
-            return None
-
         alg = conf.get("api_auth", "jwt_algorithm", fallback="HS512") or "HS512"
         audience = conf.get("api_auth", "jwt_audience", fallback="urn:airflow.apache.org:api")
-        aud = (audience.split(",")[0]).strip() if audience and "," in audience else audience
+        # Only the first audience is used when a comma-separated list is configured.
+        aud = audience.split(",")[0].strip() if audience else None
         issuer = conf.get("api_auth", "jwt_issuer", fallback=None)
+        return secret, alg, aud, issuer
 
-        try:
-            claims = jwt.decode(
-                token,
-                secret,
-                algorithms=[alg],
-                audience=aud if aud else None,
-                issuer=issuer if issuer else None,
-                options={"require": ["sub", "exp", "iat"], "verify_aud": bool(aud)},
-            )
-        except (ExpiredSignatureError, InvalidAudienceError, InvalidSignatureError, InvalidTokenError):
-            return None
+    @override
+    async def get_user_from_token(self, token: str) -> LdapUser:
+        """Decode ``token`` and return a user only if policy permits, otherwise raise."""
+        secret, alg, aud, issuer = self._jwt_config()
+        if not secret:
+            # Server misconfiguration; treat the token as unusable.
+            raise jwt.InvalidTokenError("api_auth.jwt_secret is not set")
+
+        claims = jwt.decode(
+            token,
+            secret,
+            algorithms=[alg],
+            audience=aud if aud else None,
+            issuer=issuer if issuer else None,
+            options={"require": ["sub", "exp", "iat"], "verify_aud": bool(aud)},
+        )
 
         data = claims.get("user") or {}
         user = self.deserialize_user(data)
 
-        # Enforce whitelist again at request time
+        # Enforce whitelist again at request time. If access was revoked since token was minted, redirect to logon.
         if self._policy.role_for(user.groups) is Role.NONE:
-            return None
+            raise jwt.InvalidTokenError("User is no longer a member of any Airflow access group")
 
         return user
 
     # --- Menu filtering ---
     def filter_authorized_menu_items(self, menu_items, *, user: LdapUser):
-        """Return the menu unchanged; permissions are enforced per endpoint."""
-        # Everyone can see the whole menu; the endpoints themselves enforce write restrictions.
-        return list(menu_items or [])
+        """Return the menu, hiding admin-only items from non-admins."""
+        # Endpoints enforce write restrictions; here we only hide items whose
+        # access is admin-only so non-admins don't see dead links.
+        items = list(menu_items or [])
+        if not (user and self._policy.at_least(user.groups, Role.ADMIN)):
+            items = [m for m in items if getattr(m, "name", None) != "CONFIG"]
+        return items
 
     # --- Authorization surface ---
     def _norm_method(self, method) -> str:
@@ -453,23 +500,24 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
 
         # Always allow reads
         if m == "GET":
-            return self._policy.at_least(user.groups, Role.VIEWER)
+            return role >= Role.VIEWER
 
         # Non-GET (write-ish)
         # Detect dag-run scoped writes either via explicit marker or DagAccessEntity
         if self._is_dag_run_scoped(write_scope, access_entity):
-            return self._policy.at_least(user.groups, Role.EDITOR)
+            return role >= Role.EDITOR
 
         # Everything else requires full admin
-        return self._policy.at_least(user.groups, Role.ADMIN)
+        return role >= Role.ADMIN
 
     @override
     def is_authorized_configuration(
         self, *, method: ResourceMethod, user: LdapUser, details: rd.ConfigurationDetails | None = None
     ) -> bool:
-        """Allow configuration access for admins, read-only for others."""
-        # Configuration changes are admin-only; reads are fine for all.
-        return self._is_authorized(method=method, user=user)
+        """Restrict all configuration access (read and write) to admins."""
+        if not user:
+            return False
+        return self._policy.at_least(user.groups, Role.ADMIN)
 
     @override
     def is_authorized_connection(
@@ -479,31 +527,10 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
         return self._is_authorized(method=method, user=user)
 
     @override
-    def batch_is_authorized_connection(
-        self, *, method: ResourceMethod, user: LdapUser, details: rd.ConnectionDetails | None = None
-    ) -> bool:
-        """Apply the same rules as ``is_authorized_connection`` for batch endpoints."""
-        return self._is_authorized(method=method, user=user)
-
-    @override
-    def batch_is_authorized_variable(
-        self, *, method: ResourceMethod, user: LdapUser, details: rd.VariableDetails | None = None
-    ) -> bool:
-        """Apply standard policy to batch variable endpoints."""
-        return self._is_authorized(method=method, user=user)
-
-    @override
     def is_authorized_variable(
         self, *, method: ResourceMethod, user: LdapUser, details: rd.VariableDetails | None = None
     ) -> bool:
         """Authorize individual variable operations via the central policy."""
-        return self._is_authorized(method=method, user=user)
-
-    @override
-    def batch_is_authorized_pool(
-        self, *, method: ResourceMethod, user: LdapUser, details: rd.PoolDetails | None = None
-    ) -> bool:
-        """Apply the same rules as pool single-item operations."""
         return self._is_authorized(method=method, user=user)
 
     @override
@@ -527,13 +554,12 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
         """Authorize asset alias interactions via the shared policy."""
         return self._is_authorized(method=method, user=user)
 
-    @override
     def is_authorized_backfill(
         self, *, method: ResourceMethod, user: LdapUser, details: rd.BackfillDetails | None = None
     ) -> bool:
         """Require admin access for disruptive backfill operations."""
         # Backfills are disruptive -> admin-only for writes; reads for all
-        return self._is_authorized(method=method, user=user, write_scope=None)
+        return self._is_authorized(method=method, user=user)
 
     @override
     def is_authorized_dag(
@@ -546,20 +572,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
     ) -> bool:
         """Authorize DAG operations, allowing editors to manage DAG runs."""
         # Let editor write only when the operation targets DAG RUNs
-        return self._is_authorized(method=method, user=user, access_entity=access_entity, write_scope=None)
-
-    @override
-    def batch_is_authorized_dag(
-        self,
-        *,
-        method: ResourceMethod,
-        user: LdapUser,
-        access_entity: rd.DagAccessEntity | None = None,
-        details: rd.DagDetails | None = None,
-    ) -> bool:
-        """Batch DAG endpoints follow the same rules as single DAG operations."""
-        # Let editor write only when the operation targets DAG RUNs
-        return self._is_authorized(method=method, user=user, access_entity=access_entity, write_scope=None)
+        return self._is_authorized(method=method, user=user, access_entity=access_entity)
 
     @override
     def is_authorized_view(self, *, access_view: rd.AccessView, user: LdapUser) -> bool:
@@ -598,12 +611,14 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             """Return a safe, same-origin path for redirect.
             - unwrap nested next parameters once (e.g. "/?next=/graph")
             - drop absolute URLs to other hosts
-            - default to '/'
+            - default to the configured ``post_login_redirect`` (or '/')
             """
-            target = (raw_next or "/").strip()
+            # Configured landing page when no explicit (valid) next is supplied.
+            fallback = conf.get("ldap_auth_manager", "post_login_redirect", fallback="/") or "/"
+            target = (raw_next or "").strip()
+            if not target:
+                return fallback
             try:
-                from urllib.parse import parse_qs, urlparse
-
                 # unwrap one level of nested 'next'
                 qn = parse_qs(urlparse(target).query).get("next", [])
                 if qn:
@@ -617,15 +632,21 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
                 u = urlparse(target)
                 req = urlparse(str(request.base_url))
                 if u.scheme and u.netloc and u.netloc == req.netloc:
-                    return u.path or "/"
+                    return u.path or fallback
             except Exception:
                 pass
-            return "/"
+            return fallback
 
         @router.get("/login", response_class=HTMLResponse)
-        def login_form(next: str = "/", error: str | None = None):
-            """Serve the HTML login form."""
-            return render("ldap_login.html", next=next, error=error)
+        def login_form(request: Request, next: str = "/", error: str | None = None):
+            """Serve the HTML login form.
+            """
+            if next and next != "/":
+                target = "/auth/login"
+                if error:
+                    target += "?" + urlencode({"error": error})
+                return RedirectResponse(url=target, status_code=303)
+            return render("ldap_login.html", next="/", error=error)
 
         @router.post("/token")
         async def create_token(request: Request):
@@ -658,7 +679,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             if not info:
                 if "application/json" in (request.headers.get("accept") or ""):
                     return JSONResponse({"detail": "Invalid credentials"}, status_code=401)
-                target = f"/auth/login?next={(next_param or '/')}&&error=Invalid%20credentials"
+                target = "/auth/login?" + urlencode({"error": "Invalid credentials"})
                 return RedirectResponse(url=target, status_code=303)
 
             user = LdapUser(
@@ -671,27 +692,23 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             # role check...
             role = self._policy.role_for(user.groups)
             if self._debug_logging:
-                log.info(f"LDAP login: user={user.username} groups={user.groups} role={role.name}")
+                relevant = self._policy.relevant_groups(user.groups)
+                log.info(
+                    f"LDAP login: user={user.username} "
+                    f"matched_groups={relevant} role={role.name}"
+                )
             if role is Role.NONE:
                 msg = "You are not a member of any Airflow access group"
                 if "application/json" in (request.headers.get("accept") or ""):
                     return JSONResponse({"detail": msg}, status_code=403)
-                target = f"/auth/login?next={(next_param or '/')}&&error=" + msg.replace(" ", "%20")
+                target = "/auth/login?" + urlencode({"error": msg})
                 return RedirectResponse(url=target, status_code=303)
 
             # --- mint JWT ---
-            from datetime import datetime, timedelta, timezone
-
-            import jwt
-
-            secret = conf.get("api_auth", "jwt_secret")
+            secret, alg, aud, issuer = self._jwt_config()
             if not secret:
                 return JSONResponse({"detail": "api_auth.jwt_secret is not set"}, status_code=500)
 
-            alg = conf.get("api_auth", "jwt_algorithm", fallback="HS512") or "HS512"
-            audience = conf.get("api_auth", "jwt_audience", fallback="urn:airflow.apache.org:api")
-            aud = (audience.split(",")[0]).strip() if audience and "," in audience else audience
-            issuer = conf.get("api_auth", "jwt_issuer", fallback=None)
             kid = conf.get("api_auth", "jwt_kid", fallback=None)
             exp_secs = conf.getint("api_auth", "jwt_expiration_time", fallback=36000)
 
@@ -719,7 +736,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
                 })
 
             target = _sanitize_next(next_param, request) # type: ignore[arg-type]
-            resp = RedirectResponse(url=target or "/", status_code=303)
+            resp = RedirectResponse(url=target, status_code=303)
             secure = (request.base_url.scheme == "https") or bool(conf.get("api", "ssl_cert", fallback=""))
             resp.set_cookie(
                 COOKIE_NAME_JWT_TOKEN, token, secure=secure, httponly=False, samesite='lax', path='/', max_age=exp_secs
