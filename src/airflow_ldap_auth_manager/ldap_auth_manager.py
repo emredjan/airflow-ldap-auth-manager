@@ -38,6 +38,16 @@ from airflow.sdk import Variable
 
 log = logging.getLogger("airflow.auth.ldap")
 
+# The api-server imports the auth manager once at startup, before it serves requests, so import the kubernetes client
+# here. Airflow otherwise imports it lazily when it first deserializes a pod override, and when several request
+# threads do that at once the import deadlocks and leaves ``kubernetes.client`` broken for the life of the process:
+# every DAG with a pod override then fails to deserialize ("Cannot deserialize POD objects without kubernetes
+# libraries"). The client is optional: without the cncf.kubernetes provider there is nothing to import.
+try:
+    import kubernetes.client.api_client  # noqa: F401
+except ImportError:
+    pass
+
 
 class AuthenticatedUserData(TypedDict, total=False):
     """LDAP authentication payload produced by :class:`LdapClient`."""
