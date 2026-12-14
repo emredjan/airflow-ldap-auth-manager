@@ -5,6 +5,8 @@ Key notes:
 * Implements all abstract methods from BaseAuthManager, including
   `filter_authorized_menu_items`, `is_authorized_asset[_alias]`, `is_authorized_backfill`,
   `is_authorized_pool`, `is_authorized_variable`, and `is_authorized_custom_view`.
+* The `batch_is_authorized_*` methods come from BaseAuthManager, which runs the per-item
+  checks above on each request in the batch.
 * LDAP authentication via ldap3.
 * JWT cookie handoff per Airflow 3 spec (`_token`, not httponly, secure if https).
 * Group→role mapping for admin/editor/viewer.
@@ -87,6 +89,14 @@ class LdapUser(BaseUser):
     username: str | None = None
     email: str | None = None
     groups: list[str] = field(default_factory=list)
+
+    def get_id(self) -> str:
+        """Return the LDAP user id (the user's DN)."""
+        return self.user_id
+
+    def get_name(self) -> str:
+        """Return the login name, or the user id when the token carries none."""
+        return self.username or self.user_id
 
 
 class Role(IntEnum):
@@ -353,39 +363,42 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
         )
 
     @override
-    async def get_user_from_token(self, token: str) -> LdapUser | None:
-        """Decode ``token`` and return a user only if policy permits."""
+    async def get_user_from_token(self, token: str) -> LdapUser:
+        """
+        Decode ``token`` and return its user if the policy still allows them.
+
+        Like ``BaseAuthManager.get_user_from_token``, raise rather than return ``None``: Airflow turns
+        ``ExpiredSignatureError`` into a 401, which sends the UI back to the login page, and any other
+        ``InvalidTokenError`` into a 403.
+        """
         import jwt
-        from jwt import (ExpiredSignatureError, InvalidAudienceError,
-                         InvalidSignatureError, InvalidTokenError)
+        from jwt import InvalidTokenError
 
         secret = conf.get("api_auth", "jwt_secret")
         if not secret:
-            return None
+            raise InvalidTokenError("api_auth.jwt_secret is not set")
 
         alg = conf.get("api_auth", "jwt_algorithm", fallback="HS512") or "HS512"
         audience = conf.get("api_auth", "jwt_audience", fallback="urn:airflow.apache.org:api")
         aud = (audience.split(",")[0]).strip() if audience and "," in audience else audience
         issuer = conf.get("api_auth", "jwt_issuer", fallback=None)
 
-        try:
-            claims = jwt.decode(
-                token,
-                secret,
-                algorithms=[alg],
-                audience=aud if aud else None,
-                issuer=issuer if issuer else None,
-                options={"require": ["sub", "exp", "iat"], "verify_aud": bool(aud)},
-            )
-        except (ExpiredSignatureError, InvalidAudienceError, InvalidSignatureError, InvalidTokenError):
-            return None
+        # Raises ExpiredSignatureError or another InvalidTokenError subclass on a bad token.
+        claims = jwt.decode(
+            token,
+            secret,
+            algorithms=[alg],
+            audience=aud if aud else None,
+            issuer=issuer if issuer else None,
+            options={"require": ["sub", "exp", "iat"], "verify_aud": bool(aud)},
+        )
 
         data = claims.get("user") or {}
         user = self.deserialize_user(data)
 
         # Enforce whitelist again at request time
         if self._policy.role_for(user.groups) is Role.NONE:
-            return None
+            raise InvalidTokenError("User is no longer a member of any Airflow access group")
 
         return user
 
@@ -479,31 +492,10 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
         return self._is_authorized(method=method, user=user)
 
     @override
-    def batch_is_authorized_connection(
-        self, *, method: ResourceMethod, user: LdapUser, details: rd.ConnectionDetails | None = None
-    ) -> bool:
-        """Apply the same rules as ``is_authorized_connection`` for batch endpoints."""
-        return self._is_authorized(method=method, user=user)
-
-    @override
-    def batch_is_authorized_variable(
-        self, *, method: ResourceMethod, user: LdapUser, details: rd.VariableDetails | None = None
-    ) -> bool:
-        """Apply standard policy to batch variable endpoints."""
-        return self._is_authorized(method=method, user=user)
-
-    @override
     def is_authorized_variable(
         self, *, method: ResourceMethod, user: LdapUser, details: rd.VariableDetails | None = None
     ) -> bool:
         """Authorize individual variable operations via the central policy."""
-        return self._is_authorized(method=method, user=user)
-
-    @override
-    def batch_is_authorized_pool(
-        self, *, method: ResourceMethod, user: LdapUser, details: rd.PoolDetails | None = None
-    ) -> bool:
-        """Apply the same rules as pool single-item operations."""
         return self._is_authorized(method=method, user=user)
 
     @override
@@ -545,19 +537,6 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
         details: rd.DagDetails | None = None,
     ) -> bool:
         """Authorize DAG operations, allowing editors to manage DAG runs."""
-        # Let editor write only when the operation targets DAG RUNs
-        return self._is_authorized(method=method, user=user, access_entity=access_entity, write_scope=None)
-
-    @override
-    def batch_is_authorized_dag(
-        self,
-        *,
-        method: ResourceMethod,
-        user: LdapUser,
-        access_entity: rd.DagAccessEntity | None = None,
-        details: rd.DagDetails | None = None,
-    ) -> bool:
-        """Batch DAG endpoints follow the same rules as single DAG operations."""
         # Let editor write only when the operation targets DAG RUNs
         return self._is_authorized(method=method, user=user, access_entity=access_entity, write_scope=None)
 
