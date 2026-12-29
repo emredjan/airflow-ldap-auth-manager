@@ -39,7 +39,7 @@ wheels = [
 
 [[package]]
 name = "airflow-ldap-auth-manager"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "apache-airflow" },

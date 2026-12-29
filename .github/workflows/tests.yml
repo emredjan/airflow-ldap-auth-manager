@@ -8,8 +8,13 @@ on:
         description: "Generate GitHub provenance even when skipping upload (main only)"
         type: boolean
         default: false
+      target:
+        description: "Publication destination (pypi requires matching TestPyPI files)"
+        type: choice
+        options: [none, testpypi, pypi]
+        default: none
       publish_version:
-        description: "Exact version to publish to PyPI from main (leave blank to skip upload)"
+        description: "Exact version to publish from main (leave blank to skip upload)"
         type: string
         required: false
 
@@ -36,11 +41,17 @@ jobs:
       - run: uv run --locked pytest -q
       - id: version
         env:
+          TARGET: ${{ inputs.target }}
           ATTEST: ${{ inputs.attest_build }}
           REQUESTED: ${{ inputs.publish_version }}
         run: |
           if [[ "$ATTEST" == true && "$GITHUB_REF" != refs/heads/main ]]; then
             echo "Request provenance from main."
+            exit 1
+          fi
+          if [[ -n "$REQUESTED" && "$TARGET" != testpypi && "$TARGET" != pypi ]] ||
+             [[ -z "$REQUESTED" && ( "$TARGET" == testpypi || "$TARGET" == pypi ) ]]; then
+            echo "Select a destination and enter an exact version together."
             exit 1
           fi
           version=$(uv version --short)
@@ -113,9 +124,45 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
 
-  publish:
+  publish-testpypi:
     needs: [build, test, provenance]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_version == needs.build.outputs.version
+    if: inputs.target == 'testpypi' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_version == needs.build.outputs.version
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          attestations: true
+          repository-url: https://test.pypi.org/legacy/
+
+  verify-testpypi:
+    needs: [build, provenance, publish-testpypi]
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.provenance.result == 'success' &&
+      (needs.publish-testpypi.result == 'success' || inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: python3 scripts/check_index.py testpypi "$VERSION"
+
+  publish-pypi:
+    needs: [build, test, provenance, verify-testpypi]
+    if: >-
+      !cancelled() && needs.verify-testpypi.result == 'success' && inputs.target == 'pypi' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_version == needs.build.outputs.version
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -129,3 +176,19 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           attestations: true
+
+  verify-pypi:
+    needs: [build, publish-pypi]
+    if: >-
+      !cancelled() && needs.publish-pypi.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: python3 scripts/check_index.py pypi "$VERSION"
