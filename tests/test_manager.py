@@ -56,7 +56,9 @@ def test_browser(client, manager):
     result = client.get("/api/v2/auth/logout", follow_redirects=False)
     assert result.is_redirect
     if result.headers["location"].endswith("/auth/logout"):
-        client.get(result.headers["location"])
+        logout = client.get(result.headers["location"])
+        assert logout.headers["location"] == "/auth/login"
+        assert client.get(logout.headers["location"]).status_code == 200
     assert "_token" not in client.cookies
     if hasattr(manager, "revoke_token"):
         with pytest.raises(jwt.InvalidTokenError):
@@ -137,7 +139,7 @@ def test_redirect(manager, target):
         response = c.post("/token", data={**credentials, "next": target})
     assert response.headers["location"] == "/"
     assert "Secure" in response.headers["set-cookie"]
-    assert c.get("/logout", params={"next": target}).headers["location"] == "/"
+    assert c.get("/logout", params={"next": target}).headers["location"] == "/auth/login"
     assert "_token" not in c.cookies
 
 
@@ -231,9 +233,20 @@ def test_prefix(manager, monkeypatch):
     with patch.object(manager._ldap, "authenticate", return_value={"dn": "test", "groups": ["read"]}):
         result = c.post("/token", data=credentials)
     assert result.headers["location"] == "/airflow/"
+    logout = c.get("/logout")
+    assert logout.headers["location"] == "/airflow/auth/login"
     if hasattr(app, "get_cookie_path"):
         assert "Path=/airflow/" in result.headers["set-cookie"]
-        assert len(c.get("/logout").headers.get_list("set-cookie")) == 2
+        assert len(logout.headers.get_list("set-cookie")) == 2
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"), [("", "/signed-out"), ("/", "/"), ("/custom", "/custom")]
+)
+def test_logout_override(manager, monkeypatch, configured, expected):
+    monkeypatch.setenv("AIRFLOW__LDAP_AUTH_MANAGER__LOGOUT_REDIRECT", configured)
+    c = TestClient(manager.get_fastapi_app(), follow_redirects=False)
+    assert c.get("/logout", params={"next": "/signed-out"}).headers["location"] == expected
 
 
 def test_variable_import(client, manager):
@@ -263,12 +276,14 @@ def custom_audience(monkeypatch):
 
 
 @pytest.mark.parametrize("legacy", [None, "apache-airflow", "urn:airflow.apache.org:api"])
-def test_login_audience(client, custom_audience, monkeypatch, legacy):
+def test_login_audience(client, custom_audience, monkeypatch, legacy, caplog):
     if legacy:
         monkeypatch.setenv("AIRFLOW__API__JWT_AUDIENCE", legacy)
     client.cookies.clear()
     response = client.post("/auth/token", data=credentials)
     assert response.status_code == 303
+    if not hasattr(ldap.BaseAuthManager, "_get_jwt_audience"):
+        assert ("Airflow JWT audiences differ" in caplog.text) == (legacy != custom_audience)
     token = client.cookies["_token"]
     dashboard = client.get(response.headers["location"])
     assert dashboard.status_code == 200

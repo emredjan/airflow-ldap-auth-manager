@@ -56,7 +56,30 @@ auth_manager = airflow_ldap_auth_manager.LdapAuthManager
 
 **Plan for users to sign in again.** Tokens from the previous implementation have a nested user payload and are rejected. Upgrade all API servers together, clear old browser cookies and replace stored API tokens. Run Airflow's normal database migrations before starting upgraded servers.
 
-Use the same strong signing key on all API servers, for example via `AIRFLOW__API_AUTH__JWT_SECRET` from a secret store. Airflow handles signing, validation, expiry and revocation. Leave audience and issuer options unset unless you need custom values. Set a custom audience in `[api_auth] jwt_audience`. Some older Airflow versions (including 3.1.8) sign with `[api] jwt_audience` and validate with `[api_auth] jwt_audience`. When they differ, the LDAP manager signs for the validator’s audience. It never accepts additional audiences. Restart all API workers after changing configuration because Airflow caches both objects.
+Use the same strong signing key on all API servers, for example via `AIRFLOW__API_AUTH__JWT_SECRET` from a secret store. Airflow handles signing, validation, expiry and revocation. Leave audience and issuer options unset unless you need custom values.
+
+#### Custom JWT audiences on Airflow 3.1.8
+
+Airflow 3.1.8 reads the signing audience from `[api]` and the validation audience from `[api_auth]`. If you already use a custom audience, keep your own value. Both configurations below work with this manager.
+
+| Configuration | What happens on 3.1.8 |
+| --- | --- |
+| Custom `jwt_audience` only in `[api_auth]` | If the signer defaults to a different audience, the manager logs `Airflow JWT audiences differ. Signing for the API validator's audience.` and issues a token for the validator's audience. |
+| Same `jwt_audience` in both sections | Airflow already signs for the expected audience. The manager issues no mismatch warning. |
+
+For example, to avoid the warning on 3.1.8, use matching values.
+
+```ini
+[api_auth]
+jwt_audience = urn:airflow.apache.org:api
+
+[api]
+jwt_audience = urn:airflow.apache.org:api
+```
+
+On Airflow 3.4.1 use only `[api_auth]` for this setting. The compatibility fix leaves validation intact. Tokens issued for a different audience are still rejected.
+
+**Deploy the configuration before restarting all API server workers.** Airflow caches the signer and validator. With systemd, confirm the service uses the intended configuration file and environment overrides, then restart the API service (for example, `sudo systemctl restart airflow-api-server`). A new shell can show updated values while the running workers still use the old ones.
 
 ### Access policy
 
@@ -107,7 +130,6 @@ email_attr = mail
 start_tls = false
 verify_ssl = true
 post_login_redirect = /
-logout_redirect = /
 debug_logging = false
 ```
 
@@ -262,12 +284,12 @@ verify_ssl = true
 #
 post_login_redirect = /
 
-# Path (relative to the Airflow web root) to redirect a user after logout.
-# Example: "/" or "/login"
+# Leave unset to return to the login page, including any API base path.
+# An explicit value overrides the request's next parameter.
 #
 # Variable: AIRFLOW__LDAP_AUTH_MANAGER__LOGOUT_REDIRECT
 #
-logout_redirect = /
+# logout_redirect = /signed-out
 
 # Enable debug logging for LDAP operations.
 # This can be useful to troubleshoot LDAP issues, but beware that it may log
@@ -317,6 +339,16 @@ Optionally, it can log the authenticated identity via the LDAP `whoami` extended
 - Bind credentials should preferably be supplied via `*_secret` indirection (Variables → Secrets Backend), not plaintext.
 
 ## Troubleshooting
+
+### Redirects and temporary 401 responses
+
+Opening the dashboard while signed out can trigger several HTTP 401 responses from protected endpoints such as `/ui/config` and `/ui/auth/menus` before Airflow sends the browser to login. Open `/auth/login` directly to avoid this initial dashboard load. Include any configured API path prefix.
+
+After logout, the manager now returns directly to login by default. **Remove an existing `logout_redirect = /`** (or the matching environment override) to use this default. An explicit `/` still loads the dashboard and may produce those temporary 401s. With no override, a safe same-origin `next` on `/auth/logout` takes precedence over the login page.
+
+If the browser returns to login **after submitting valid credentials**, check the API worker logs. A dashboard response that deletes `_token` with `Max-Age=0` followed by 401s can indicate token rejection. If the logs say `Audience doesn't match`, check the deployed audience settings and worker restart order above. Never share raw cookies or JWTs.
+
+### LDAP and static files
 
 - **Can’t bind / invalid credentials:** test with `ldapsearch` using the same DN/password and base/filter.
 - **User not found:** verify `user_search_base` and `user_search_filter` (remember `{username}` substitution).

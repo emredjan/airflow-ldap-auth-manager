@@ -14,6 +14,10 @@ For 3.1.0 use `python -m pip install -c tests/constraints-3.1.0.txt . pytest 'ap
 
 For 3.1.8 use `python -m pip install -c tests/constraints-3.1.8.txt . pytest 'apache-airflow==3.1.8'`. The login regression test starts with an empty cookie jar and exercises the dashboard, configuration and menu requests with the legacy audience missing, different and matching. A separate test checks that a correctly signed token intended for another audience is rejected.
 
+## Airflow 3.1.8 deployment notes
+
+Live testing on Python 3.13 confirmed successful login with a custom audience in `[api_auth]` alone (compatibility warning) and with matching values in both sections (no warning). See the [configuration example](README.md#custom-jwt-audiences-on-airflow-318) for deployment order and the [redirect notes](README.md#redirects-and-temporary-401-responses) for the distinction between signed-out requests and a login loop.
+
 ## Reference review
 
 Compared the [3.1.0 base manager](https://github.com/apache/airflow/blob/3.1.0/airflow-core/src/airflow/api_fastapi/auth/managers/base_auth_manager.py) with the [3.4.1 contract](https://github.com/apache/airflow/blob/3.4.1/airflow-core/src/airflow/api_fastapi/auth/managers/base_auth_manager.py), the [SimpleAuthManager example and login routes](https://github.com/apache/airflow/tree/3.4.1/airflow-core/src/airflow/api_fastapi/auth/managers/simple) and the [core logout handler](https://github.com/apache/airflow/blob/3.4.1/airflow-core/src/airflow/api_fastapi/core_api/routes/public/auth.py).

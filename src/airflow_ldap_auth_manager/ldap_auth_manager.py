@@ -623,8 +623,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             tpl = jinja_env.get_template(name)
             return HTMLResponse(tpl.render(**ctx))
 
-        def _sanitize_next(target, request):
-            fallback = api.API_ROOT_PATH or "/"
+        def _sanitize_next(target, request, *, fallback=api.API_ROOT_PATH or "/"):
             if not isinstance(target, str) or "\\" in target or any(ord(c) < 32 for c in target):
                 return fallback
             try:
@@ -741,7 +740,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             if token and hasattr(self, "revoke_token"):
                 self.revoke_token(token)
             target = conf.get("ldap_auth_manager", "logout_redirect", fallback="") or _sanitize_next(
-                next, request
+                next, request, fallback=self.get_url_login()
             )
             resp = RedirectResponse(url=target)
             resp.delete_cookie(COOKIE_NAME_JWT_TOKEN, path=cookie_path)
