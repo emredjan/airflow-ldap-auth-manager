@@ -50,10 +50,10 @@ Use a clean checkout or move old release files out of `dist/` first.
 ```sh
 uv build
 uv run --locked python scripts/check_dist.py
-uv publish --dry-run dist/*.whl dist/*.tar.gz
+uvx twine check --strict dist/*.whl dist/*.tar.gz
 ```
 
-By default uv builds the source archive first and builds the wheel from that archive. The check compares metadata and file contents to the checkout and rejects extra distribution archives. The dry run performs publishing checks without uploading. It does not verify that you have permission to publish.
+By default uv builds the source archive first and builds the wheel from that archive. The check compares metadata and file contents to the checkout and rejects extra distribution archives. Twine checks the package descriptions locally. It does not upload files or verify repository credentials.
 
 The `uv_build` backend includes the package tree under `src/airflow_ldap_auth_manager/`, including the HTML template, CSS and SVG. Keep new runtime files under that tree. Add required files to `scripts/check_dist.py` and exercise their installed paths in tests. Use `source-include` for additional source-only material. The license belongs in both archives. To exercise the isolated backend used by other build frontends, run `uv build --force-pep517`.
 
@@ -75,8 +75,8 @@ Use a fresh environment for each version. For 3.1.0 select Python 3.12 and `test
 
 1. Start from an up-to-date branch. Check the current version with `uv version --short`. For a future release use `uv version --bump patch`, `uv version --bump minor` or `uv version X.Y.Z`. Version 0.2.0 is already set. The package reads its installed version from metadata.
 2. Update [CHANGELOG.md](CHANGELOG.md), migration notes and compatibility information. Review the project and lockfile diffs.
-3. Run the tests, build, archive checks and dry run above. Review the wheel in a separate environment. Merge the reviewed changes and confirm the intended commit on `main`.
-4. Choose one publishing method below. PyPI does not allow reusing uploaded filenames. After publication, verify the version and both files on [PyPI](https://pypi.org/project/airflow-ldap-auth-manager/), then tag the published commit and record the release notes.
+3. Run the tests, build, archive checks and Twine checks above. Review the wheel in a separate environment. Merge the reviewed changes and confirm the intended commit on `main`.
+4. Choose one publishing method below. PyPI does not allow reusing uploaded filenames. Verify the version and both files on the selected repository. After the production [PyPI](https://pypi.org/project/airflow-ldap-auth-manager/) release, tag the published commit and record the release notes.
 
 ### GitHub Actions with Trusted Publishing
 
@@ -87,15 +87,28 @@ One-time setup for a maintainer:
 
 After the workflow is on the default branch, open **Actions → Airflow compatibility → Run workflow**. Select `main` and enter the exact project version (for example `0.2.0`) in `publish_version`. Approve the environment deployment if prompted. Blank input, pushes and pull requests run checks only. The publish job obtains a short-lived credential and uploads the same artifacts tested by the matrix using `uv publish --trusted-publishing always`.
 
-### Manual publishing with a project-scoped PyPI token
+### Local publishing with Twine and an existing `~/.pypirc`
 
-Build and check a clean copy of the exact release commit first. In fish, use a temporary environment variable to keep the token out of command history. **This uploads to production PyPI.**
+Build and check the release commit using [Build and inspect](#build-and-inspect). `uvx` runs Twine in an isolated environment. Twine reads `~/.pypirc` by default, so you can reuse your repository URLs and credentials without defining uv indexes or adding Twine to the project.
 
-```fish
-begin
-    read --local --silent --export --prompt-str 'PyPI token: ' UV_PUBLISH_TOKEN
-    and uv publish --trusted-publishing never dist/*.whl dist/*.tar.gz
-end
+**Each command uploads both archives. Run only the command for your intended destination.** Replace the example alias after `-r` with the exact section name from your file, without brackets. For example, use `-r pypi` if production is named `[pypi]`.
+
+Development (`[pypi-dev]`)
+
+```sh
+uvx twine upload -r pypi-dev dist/*.whl dist/*.tar.gz
 ```
 
-Keep credentials out of the repository, shell history and logs. If a release was interrupted, check PyPI for existing files and compare their hashes before retrying.
+Local mirror (`[pypimirror]`)
+
+```sh
+uvx twine upload -r pypimirror dist/*.whl dist/*.tar.gz
+```
+
+Production (`[pypi-prod]`)
+
+```sh
+uvx twine upload -r pypi-prod dist/*.whl dist/*.tar.gz
+```
+
+For a different config file, add `--config-file /path/to/.pypirc` after `upload`. Keep credentials out of Git and restrict access to the file (`chmod 600 ~/.pypirc` on Linux or macOS). If an upload is interrupted, compare the remote files and hashes with your local archives before retrying.
