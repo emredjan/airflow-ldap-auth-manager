@@ -82,11 +82,12 @@ Use a fresh environment for each version. For 3.1.0 select Python 3.12 and `test
 
 Open **Actions → Airflow compatibility → Run workflow** and select `main`. Every run builds the wheel and source archive once with uv and tests the installed wheel across the Airflow matrix.
 
-| Goal | `attest_build` | `publish_version` |
-| --- | --- | --- |
-| Build and test only | Off | Blank |
-| Build with GitHub provenance, no PyPI upload | On | Blank |
-| Publish with GitHub provenance and PyPI attestations | Either | Exact unpublished project version |
+| Goal | `attest_build` | `target` | `publish_version` |
+| --- | --- | --- | --- |
+| Build and test | Off | none | Blank |
+| GitHub provenance only | On | none | Blank |
+| Stage on TestPyPI | Either | testpypi | Exact project version |
+| Promote to PyPI | Either | pypi | Same version |
 
 Pushes and pull requests never sign or publish. For a build without publication, download the **distributions** artifact from the run. To verify GitHub provenance, extract the attested artifact and run these commands in the directory containing the two files.
 
@@ -99,10 +100,12 @@ gh attestation verify *.tar.gz --repo emredjan/airflow-ldap-auth-manager
 
 One-time setup for a maintainer:
 
-1. Create a GitHub environment named `pypi`. Restrict it to `main` and configure required reviewers if available.
-2. In the PyPI project's **Publishing** settings add a GitHub Trusted Publisher for owner `emredjan`, repository `airflow-ldap-auth-manager`, workflow filename `tests.yml`, environment `pypi`. See [PyPI's guide](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
+1. Create separate GitHub environments named `testpypi` and `pypi`. Restrict both to `main` and configure reviewers if available.
+2. On each index configure a GitHub Trusted Publisher for owner `emredjan`, repository `airflow-ldap-auth-manager`, workflow `tests.yml`. Use environment `testpypi` on [TestPyPI](https://test.pypi.org/) and `pypi` on [PyPI](https://pypi.org/). For a new project use a [pending publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/).
 
-Run the workflow with the exact unpublished version from `uv version --short`. Confirm the commit before approving the deployment. The publish job downloads the same archives after tests and GitHub attestation succeed. The official PyPA action uses short-lived credentials and attaches a [PEP 740 publication attestation](https://docs.pypi.org/attestations/producing-attestations/) to each upload. Check **Provenance** on each file’s PyPI details page for the expected repository, workflow and commit.
+Run `testpypi` first. Wait for verification to pass and review both files. Then dispatch `pypi` separately from the same commit on main. Each run builds, tests and attests independently. Production checks the rebuilt archives against the TestPyPI SHA-256 hashes and expected publisher metadata before upload. A mismatch blocks publication. Investigate any differences before retrying.
+
+The official PyPA action uses short-lived credentials and attaches a [PEP 740 publication attestation](https://docs.pypi.org/attestations/producing-attestations/) to each upload. Both indexes are checked after publication. Review **Provenance** on each file for the expected commit.
 
 PyPI accepts attestations only at upload time. A later GitHub build cannot add them to existing files. Local Twine uploads below do not produce these attestations. Choose GitHub publishing for future releases that need PyPI provenance.
 

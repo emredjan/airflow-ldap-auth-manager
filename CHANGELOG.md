@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Document how to keep the deployed Airflow version pinned when installing with pip or uv (#25).
+- Add GitHub build provenance and PEP 740 publication attestations (#26). Separate TestPyPI and PyPI uploads and check both distribution hashes and publisher metadata before promotion.
+- Update checkout and artifact actions to Node.js 24 (#27).
+- No auth manager behavior or configuration changes from 0.3.0.
+
 ## 0.3.0
 
 ### Upgrade notes
