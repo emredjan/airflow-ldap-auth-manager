@@ -163,18 +163,22 @@ def test_ldap(monkeypatch, failure):
     monkeypatch.setenv("AIRFLOW__LDAP_AUTH_MANAGER__START_TLS", "True")
     monkeypatch.setenv("AIRFLOW__LDAP_AUTH_MANAGER__GROUP_SEARCH_BASE", "ou=groups,dc=test")
     client = ldap.LdapClient()
-    svc, user, groups = Mock(), Mock(), Mock()
+    svc, user = Mock(), Mock()
     svc.entries = [Mock(entry_dn="uid=a(b),dc=test", entry_attributes_as_dict={"uid": ["alice"]})]
-    groups.entries = [Mock(cn="read")]
+
+    def search(**kwargs):
+        if kwargs["search_base"] == "ou=groups,dc=test":
+            if failure == "group":
+                raise ConnectionError
+            svc.entries = [Mock(cn="read")]
+        return failure != "missing"
+
+    svc.search.side_effect = search
     if failure == "tls":
         user.start_tls.return_value = False
     if failure == "user":
         user.bind.return_value = False
-    if failure == "missing":
-        svc.search.return_value = False
-    if failure == "group":
-        groups.search.side_effect = ConnectionError
-    with patch.object(ldap, "Connection", side_effect=[svc, user, groups]) as connect:
+    with patch.object(ldap, "Connection", side_effect=[svc, user]) as connect:
         assert client.authenticate("alice", "") is None
         if failure in {"group", "tls"}:
             with pytest.raises(ConnectionError):
@@ -183,14 +187,15 @@ def test_ldap(monkeypatch, failure):
             info = client.authenticate("a*", "pw")
             if failure == "none":
                 assert info["groups"] == ["read"]
-                assert r"uid=a\28b\29" in groups.search.call_args.kwargs["search_filter"]
-                assert r"a\2a" in groups.search.call_args.kwargs["search_filter"]
+                assert r"uid=a\28b\29" in svc.search.call_args.kwargs["search_filter"]
+                assert r"a\2a" in svc.search.call_args.kwargs["search_filter"]
             else:
                 assert info is None
-        assert r"a\2a" in svc.search.call_args.kwargs["search_filter"]
+        assert r"a\2a" in svc.search.call_args_list[0].kwargs["search_filter"]
         if failure == "tls":
             user.bind.assert_not_called()
-        for conn in [svc, user, groups][: connect.call_count]:
+        assert connect.call_count == (1 if failure == "missing" else 2)
+        for conn in [svc, user][: connect.call_count]:
             conn.start_tls.assert_called_once()
             conn.unbind.assert_called_once()
 
@@ -315,3 +320,60 @@ def test_packaged_login_assets(client):
         assert asset.status_code == 200
         assert asset.headers["content-type"].startswith(media_type)
         assert asset.content
+
+
+def test_provider_registration(monkeypatch):
+    from airflow.providers_manager import ProvidersManager
+
+    from airflow_ldap_auth_manager import LdapAuthManager, __version__
+    from airflow_ldap_auth_manager.provider import USER_FILTER
+
+    providers = ProvidersManager()
+    data = providers.providers["airflow-ldap-auth-manager"].data
+    assert data["versions"] == [__version__]
+    assert "airflow_ldap_auth_manager.LdapAuthManager" in providers.auth_managers
+    assert LdapAuthManager is ldap.LdapAuthManager
+    options = data["config"]["ldap_auth_manager"]["options"]
+    for name in ("bind_dn", "bind_password", "bind_dn_secret", "bind_password_secret"):
+        assert options[name]["sensitive"] and options[name]["default"] is None
+    monkeypatch.delenv("AIRFLOW__LDAP_AUTH_MANAGER__TEAM_GROUPS")
+    assert ldap.Policy().team_groups == {}
+    assert ldap.LdapClient()._user_filter_tpl == USER_FILTER
+
+
+@pytest.mark.parametrize("user", [viewer, editor, admin, ldap.LdapUser("unknown")])
+def test_config_permissions(manager, user):
+    from airflow.api_fastapi.common.types import MenuItem
+
+    for method in ("GET", "POST", "PUT", "DELETE"):
+        assert manager.is_authorized_configuration(method=method, user=user) is (user is admin)
+    menu = manager.get_authorized_menu_items(user=user)
+    assert (MenuItem.CONFIG in menu) is (user is admin)
+    if hasattr(MenuItem, "DAG_BUNDLES"):
+        assert (MenuItem.DAG_BUNDLES in menu) is (user is admin)
+    assert (MenuItem.DAGS in menu) is bool(user.groups)
+
+
+def test_config_endpoint(client, manager):
+    client.cookies.clear()
+    headers = {"Authorization": f"Bearer {manager.generate_jwt(viewer)}"}
+    assert client.get("/api/v2/config", headers=headers).status_code == 403
+    assert client.get("/ui/config", headers=headers).status_code == 200
+
+
+def test_private_groups_excluded(manager, monkeypatch):
+    monkeypatch.setattr(manager, "_debug_logging", True)
+    with (
+        patch.object(
+            manager._ldap,
+            "authenticate",
+            return_value={"dn": "uid=alice,dc=test", "groups": ["READ", "engineering", "private-division"]},
+        ),
+        patch.object(ldap.log, "info") as info,
+    ):
+        response = TestClient(manager.get_fastapi_app()).post("/token", json=credentials)
+    assert response.status_code == 200
+    assert "private-division" not in str(info.call_args_list)
+    assert "READ" in str(info.call_args_list)
+    user = asyncio.run(manager.get_user_from_token(response.json()["access_token"]))
+    assert user.groups == ["READ", "engineering"]

@@ -29,6 +29,9 @@ dependencies = [
   "python-multipart>=0.0.20",
 ]
 
+[project.entry-points."apache_airflow_provider"]
+provider_info = "airflow_ldap_auth_manager.provider:get_provider_info"
+
 [project.urls]
 Homepage = "https://github.com/emredjan/airflow-ldap-auth-manager"
 
