@@ -1,15 +1,15 @@
-# pyproject.toml
 [build-system]
-requires = ["setuptools>=69", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.13.9,<0.14"]
+build-backend = "uv_build"
 
 [project]
 name = "airflow-ldap-auth-manager"
-version = "0.1.1"
+version = "0.2.0"
 description = "LDAP-based AuthManager for Apache Airflow 3.x"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
@@ -32,12 +32,15 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/emredjan/airflow-ldap-auth-manager"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[dependency-groups]
+test = ["pytest>=8"]
+dev = [{ include-group = "test" }, "ruff>=0.14"]
 
-[tool.setuptools.package-data]
-# Make sure templates and static assets get installed
-"airflow_ldap_auth_manager" = [
-  "templates/*.html",
-  "static/*",
-]
+[tool.uv.build-backend]
+# uv_build includes all files under src/airflow_ldap_auth_manager, including
+# templates/ and static/. These extra files belong only in the source archive.
+source-include = ["CHANGELOG.md", "COMPATIBILITY.md", "DEVELOPMENT.md", "tests/**", "scripts/check_dist.py"]
+source-exclude = ["**/__pycache__/**", "**/*.pyc"]
+
+[tool.ruff]
+line-length = 110

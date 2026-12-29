@@ -225,3 +225,6 @@ __pycache__/
 **/_external/
 
 _backup/
+
+# Isolated wheel test environments
+.venv-*/

@@ -2,6 +2,8 @@
 
 A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users against **LDAP/Active Directory** and maps LDAP groups to Airflow roles (**admin / editor / viewer**). It supports redundant LDAP servers, secure transport (LDAPS or StartTLS), and secret indirection for bind credentials via Airflow’s **Secrets Backend** (Variables).
 
+[Development and releases](DEVELOPMENT.md) · [Changelog](CHANGELOG.md) · [Airflow compatibility](COMPATIBILITY.md)
+
 ## Features
 
 - **LDAP/AD authentication** using [`ldap3`](https://ldap3.readthedocs.io/)
@@ -22,22 +24,17 @@ A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users a
 
 ## Installation
 
-Pin the Airflow version already deployed when adding the manager. Use your deployment's constraints file for reproducible dependencies. The [compatibility notes](COMPATIBILITY.md) cover the test matrix and issue review. Install from source to use the changes on this branch before release.
+Install into the active Airflow environment. Pin your deployed Airflow version and apply your deployment's constraints when needed. For example, on Airflow 3.4.1, install the published package with uv or pip.
 
-Install from PyPi into the environment where Airflow is installed:
-
-```shell
-python -m pip install "apache-airflow==$(airflow version)" airflow-ldap-auth-manager
+```sh
+uv pip install "apache-airflow==3.4.1" airflow-ldap-auth-manager
 ```
 
-
-Or install after cloning the project:
-
-```shell
-git clone https://github.com/emredjan/airflow-ldap-auth-manager.git
-cd airflow-ldap-auth-manager
-python -m pip install "apache-airflow==$(airflow version)" .
+```sh
+python -m pip install "apache-airflow==3.4.1" airflow-ldap-auth-manager
 ```
+
+For unreleased changes, run `uv pip install "apache-airflow==3.4.1" .` from the checked-out source using the target virtual environment. For development, follow the [uv setup guide](DEVELOPMENT.md) in a separate checkout environment. The project's `uv sync` manages the full development environment and may remove unrelated packages.
 
 ## Configure Airflow
 
