@@ -4,8 +4,12 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      attest_build:
+        description: "Generate GitHub provenance even when skipping upload (main only)"
+        type: boolean
+        default: false
       publish_version:
-        description: "Exact version to publish to PyPI from main (leave blank for tests only)"
+        description: "Exact version to publish to PyPI from main (leave blank to skip upload)"
         type: string
         required: false
 
@@ -32,8 +36,13 @@ jobs:
       - run: uv run --locked pytest -q
       - id: version
         env:
+          ATTEST: ${{ inputs.attest_build }}
           REQUESTED: ${{ inputs.publish_version }}
         run: |
+          if [[ "$ATTEST" == true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Request provenance from main."
+            exit 1
+          fi
           version=$(uv version --short)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [[ -n "$REQUESTED" && ("$REQUESTED" != "$version" || "$GITHUB_REF" != refs/heads/main) ]]; then
@@ -85,8 +94,27 @@ jobs:
           uv pip check
           .venv/bin/python -m pytest -q
 
-  publish:
+  provenance:
     needs: [build, test]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.attest_build || inputs.publish_version == needs.build.outputs.version)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+
+  publish:
+    needs: [build, test, provenance]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_version == needs.build.outputs.version
     runs-on: ubuntu-latest
     environment: pypi
@@ -94,12 +122,10 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: ${{ env.UV_VERSION }}
-          enable-cache: false
       - uses: actions/download-artifact@v4
         with:
           name: distributions
           path: dist
-      - run: uv publish --trusted-publishing always dist/*.whl dist/*.tar.gz
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          attestations: true
