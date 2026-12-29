@@ -56,7 +56,7 @@ auth_manager = airflow_ldap_auth_manager.LdapAuthManager
 
 **Plan for users to sign in again.** Tokens from the previous implementation have a nested user payload and are rejected. Upgrade all API servers together, clear old browser cookies and replace stored API tokens. Run Airflow's normal database migrations before starting upgraded servers.
 
-Use the same strong signing key on all API servers, for example via `AIRFLOW__API_AUTH__JWT_SECRET` from a secret store. Airflow handles signing, validation, expiry and revocation. Leave audience and issuer options unset unless you need custom values. On older releases such as 3.1.0, set a custom audience identically in both `[api]` and `[api_auth]`. On 3.4.1 use `[api_auth]`.
+Use the same strong signing key on all API servers, for example via `AIRFLOW__API_AUTH__JWT_SECRET` from a secret store. Airflow handles signing, validation, expiry and revocation. Leave audience and issuer options unset unless you need custom values. Set a custom audience in `[api_auth] jwt_audience`. Some older Airflow versions (including 3.1.8) sign with `[api] jwt_audience` and validate with `[api_auth] jwt_audience`. When they differ, the LDAP manager signs for the validator’s audience. It never accepts additional audiences. Restart all API workers after changing configuration because Airflow caches both objects.
 
 ### Access policy
 

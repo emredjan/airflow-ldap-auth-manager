@@ -1,6 +1,6 @@
 # Airflow compatibility and regression tests
 
-The test suite runs against Airflow 3.1.0, 3.2.1, 3.3.2 and 3.4.1 on Python 3.12. Each job installs the package, creates a temporary SQLite metadata database and mounts the LDAP routes in Airflow's core FastAPI application. The tests replace the directory boundary for HTTP requests. Separate tests use ldap3's in-memory directory and simulated TLS and connection failures. They do not verify a live LDAP server, a proxy or a browser running JavaScript.
+The test suite runs against Airflow 3.1.0, 3.2.1, 3.3.2 and 3.4.1 on Python 3.12 and Airflow 3.1.8 on Python 3.13. Each job installs the package, creates a temporary SQLite metadata database and mounts the LDAP routes in Airflow's core FastAPI application. The tests replace the directory boundary for HTTP requests. Separate tests use ldap3's in-memory directory and simulated TLS and connection failures. They do not verify a live LDAP server, a proxy or a browser running JavaScript.
 
 Run in a fresh virtual environment from the repository root.
 
@@ -11,6 +11,8 @@ python -m pytest -q
 ```
 
 For 3.1.0 use `python -m pip install -c tests/constraints-3.1.0.txt . pytest 'apache-airflow==3.1.0'`. These test pins avoid newer logging and JWT packages incompatible with that release and select a matching FastAPI version.
+
+For 3.1.8 use `python -m pip install -c tests/constraints-3.1.8.txt . pytest 'apache-airflow==3.1.8'`. The login regression test starts with an empty cookie jar and exercises the dashboard, configuration and menu requests with the legacy audience missing, different and matching. A separate test checks that a correctly signed token intended for another audience is rejected.
 
 ## Reference review
 

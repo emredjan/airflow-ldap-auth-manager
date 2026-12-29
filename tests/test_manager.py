@@ -244,3 +244,48 @@ def test_variable_import(client, manager):
         result = client.patch("/api/v2/variables", json=body, headers=headers)
         assert result.status_code == status, result.text
     assert client.get("/api/v2/variables/ldap_test_import", headers=headers).status_code == 200
+
+
+@pytest.fixture
+def custom_audience(monkeypatch):
+    # Airflow caches signer and validator independently across requests.
+    def clear_cache():
+        ldap.BaseAuthManager._get_token_signer.cache_clear()
+        ldap.BaseAuthManager._get_token_validator.cache_clear()
+
+    audience = "urn:airflow.apache.org:api"
+    monkeypatch.setenv("AIRFLOW__API_AUTH__JWT_AUDIENCE", audience)
+    clear_cache()
+    try:
+        yield audience
+    finally:
+        clear_cache()
+
+
+@pytest.mark.parametrize("legacy", [None, "apache-airflow", "urn:airflow.apache.org:api"])
+def test_login_audience(client, custom_audience, monkeypatch, legacy):
+    if legacy:
+        monkeypatch.setenv("AIRFLOW__API__JWT_AUDIENCE", legacy)
+    client.cookies.clear()
+    response = client.post("/auth/token", data=credentials)
+    assert response.status_code == 303
+    token = client.cookies["_token"]
+    dashboard = client.get(response.headers["location"])
+    assert dashboard.status_code == 200
+    headers = {} if hasattr(app, "get_cookie_path") else {"Authorization": f"Bearer {token}"}
+    assert client.get("/ui/config", headers=headers).status_code == 200
+    assert client.get("/ui/auth/menus", headers=headers).status_code == 200
+    assert client.cookies["_token"] == token
+    assert jwt.decode(token, options={"verify_signature": False})["aud"] == custom_audience
+    client.cookies.clear()
+
+
+def test_foreign_audience_rejected(manager, custom_audience):
+    token = manager.generate_jwt(viewer)
+    claims = jwt.decode(token, options={"verify_signature": False})
+    claims["aud"] = "another-service"
+    foreign = jwt.encode(
+        claims, ldap.conf.get("api_auth", "jwt_secret"), algorithm=jwt.get_unverified_header(token)["alg"]
+    )
+    with pytest.raises(jwt.InvalidAudienceError):
+        asyncio.run(manager.get_user_from_token(foreign))

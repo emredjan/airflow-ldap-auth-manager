@@ -11,6 +11,7 @@ import re
 import ssl
 from collections.abc import Iterable
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -367,6 +368,22 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
         self._ldap = LdapClient()
         self._policy = Policy()
         self._debug_logging = conf.getboolean("ldap_auth_manager", "debug_logging", fallback=False)
+
+    @classmethod
+    @override
+    def _get_token_signer(
+        cls, expiration_time_in_seconds: int = conf.getint("api_auth", "jwt_expiration_time")
+    ):
+        """Issue tokens for the audience that this Airflow worker actually validates."""
+        signer = super()._get_token_signer(expiration_time_in_seconds=expiration_time_in_seconds)
+        # Older Airflow releases sign with [api] but validate with [api_auth].
+        # Keep the validator authoritative and leave Airflow's cached signer untouched.
+        expected = cls._get_token_validator().audience
+        if isinstance(expected, str) and expected and signer.audience != expected:
+            log.warning("Airflow JWT audiences differ. Signing for the API validator's audience.")
+            signer = copy(signer)
+            signer.audience = expected
+        return signer
 
     # --- Authentication surface ---
     @override

@@ -1,0 +1,2 @@
+structlog==25.5.0
+PyJWT==2.11.0
