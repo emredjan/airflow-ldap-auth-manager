@@ -73,7 +73,7 @@ Use a fresh environment for each version. For 3.1.0 select Python 3.12 and `test
 
 ## Prepare a release
 
-1. Start from an up-to-date branch. Check the current version with `uv version --short`. For a future release use `uv version --bump patch`, `uv version --bump minor` or `uv version X.Y.Z`. Version 0.2.0 is already set. The package reads its installed version from metadata.
+1. Start from an up-to-date branch. Check the current version with `uv version --short`. For a future release use `uv version --bump patch`, `uv version --bump minor` or `uv version X.Y.Z`. The package reads its installed version from metadata.
 2. Update [CHANGELOG.md](CHANGELOG.md), migration notes and compatibility information. Review the project and lockfile diffs.
 3. Run the tests, build, archive checks and Twine checks above. Review the wheel in a separate environment. Merge the reviewed changes and confirm the intended commit on `main`.
 4. Choose one publishing method below. PyPI does not allow reusing uploaded filenames. Verify the version and both files on the selected repository. After the production [PyPI](https://pypi.org/project/airflow-ldap-auth-manager/) release, tag the published commit and record the release notes.
@@ -85,7 +85,7 @@ One-time setup for a maintainer:
 1. Create a GitHub environment named `pypi`. Restrict it to `main` and configure required reviewers if available.
 2. In the PyPI project's **Publishing** settings add a GitHub Trusted Publisher for owner `emredjan`, repository `airflow-ldap-auth-manager`, workflow filename `tests.yml`, environment `pypi`. See [PyPI's guide](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
 
-After the workflow is on the default branch, open **Actions → Airflow compatibility → Run workflow**. Select `main` and enter the exact project version (for example `0.2.0`) in `publish_version`. Approve the environment deployment if prompted. Blank input, pushes and pull requests run checks only. The publish job obtains a short-lived credential and uploads the same artifacts tested by the matrix using `uv publish --trusted-publishing always`.
+After the workflow is on the default branch, open **Actions → Airflow compatibility → Run workflow**. Select `main` and enter the exact project version (for example `0.3.0`) in `publish_version`. Approve the environment deployment if prompted. Blank input, pushes and pull requests run checks only. The publish job obtains a short-lived credential and uploads the same artifacts tested by the matrix using `uv publish --trusted-publishing always`.
 
 ### Local publishing with Twine and an existing `~/.pypirc`
 
