@@ -29,6 +29,6 @@ Compared the [3.1.0 base manager](https://github.com/apache/airflow/blob/3.1.0/a
 | #14, PR #13 | Explicitly unbind service and user connections, release pool references, escape LDAP filters, guard empty credentials, use StartTLS before both binds and limit requested attributes and token groups. |
 | #8 | Installation and dependency checks passed in clean environments including 3.2.1. The report lacks the original constraints needed to identify its resolver conflict. |
 | #2 | The maintainer closed the FAB Security menu request. LDAP remains the source of role assignments. |
-| PRs #1, #3, #7 and #10 | Kept the public class path, login customization and search-based bind flow. Direct bind is a separate feature and is not enabled. |
+| PRs #1, #3, #7 and #10 | Kept the public class path, login customization and search-based bind flow. Direct bind is opt-in. DN binds are tested with an in-memory directory and UPN lookups with simulated AD responses. Verify directory permissions and TLS in staging. |
 
 See the repository's [issues](https://github.com/emredjan/airflow-ldap-auth-manager/issues?q=is%3Aissue) and [pull requests](https://github.com/emredjan/airflow-ldap-auth-manager/pulls?q=is%3Apr) for the original reports.

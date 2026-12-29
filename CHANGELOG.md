@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add optional direct LDAP DN and Active Directory UPN binds without a service account. Search mode remains the default. Thanks to [@dlebedev](https://github.com/dlebedev) for proposing direct bind in [#10](https://github.com/emredjan/airflow-ldap-auth-manager/pull/10).
+
 - Register the LDAP provider, auth manager and sensitive configuration metadata with Airflow. Restrict configuration access to admins and hide unavailable menu entries.
 - Reuse the service connection, streamline role checks and log only mapped groups. Thanks to [@jox-gh](https://github.com/jox-gh) for the proposals in [#13](https://github.com/emredjan/airflow-ldap-auth-manager/pull/13).
 

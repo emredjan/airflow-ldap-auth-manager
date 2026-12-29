@@ -25,6 +25,13 @@ def get_cli_commands():
 def get_provider_info():
     options = {
         "server_uri": _option("Comma-separated LDAP or LDAPS server URIs."),
+        "bind_mode": _option(
+            "Search with a service account (search) or bind as the user (direct).", "search"
+        ),
+        "bind_dn_template": _option(
+            "Direct bind DN or UPN with a single {username} placeholder.",
+            example="uid={username},ou=users,dc=example,dc=com",
+        ),
         "bind_dn": _option("Service account distinguished name.", sensitive=True),
         "bind_password": _option("Service account password.", sensitive=True),
         "bind_dn_secret": _option("Airflow Variable containing the service DN.", sensitive=True),

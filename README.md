@@ -143,6 +143,46 @@ Environment variable overrides are supported in the standard Airflow fashion, fo
 `AIRFLOW__LDAP_AUTH_MANAGER__BIND_DN_SECRET=api_server/ldap_auth_manager/bind_dn`
 
 
+### Direct bind without a service account
+
+The default `bind_mode = search` retains service-account lookup. Choose `direct` when the directory accepts a predictable login identity and each user can read their own entry and the groups needed for role and team mapping. Direct mode skips the service credentials and their Variable lookups. A failed login never falls back to another bind mode.
+
+Use **one** of these configurations. In both examples the user enters `alice` and their password. Configure TLS and replace the sample DNs, domain and group names for your directory.
+
+#### LDAP distinguished name (DN)
+
+```ini
+[ldap_auth_manager]
+server_uri = ldaps://ldap.example.com:636
+bind_mode = direct
+bind_dn_template = uid={username},ou=users,dc=example,dc=com
+group_search_base = ou=groups,dc=example,dc=com
+group_member_attr = member
+viewer_groups = airflow-viewers
+```
+
+The placeholder must occupy the entire first RDN value. The manager escapes it and reads that exact DN with a base-object search. The template fixes the subtree, so `user_search_base` is unused in this mode.
+
+#### Active Directory user principal name (UPN)
+
+```ini
+[ldap_auth_manager]
+server_uri = ldaps://ad.example.com:636
+bind_mode = direct
+bind_dn_template = {username}@example.com
+user_search_base = DC=example,DC=com
+username_attr = sAMAccountName
+group_search_base = OU=Groups,DC=example,DC=com
+group_member_attr = member
+viewer_groups = airflow-viewers
+```
+
+Enter the local part only. After binding as `alice@example.com`, the manager searches exactly one configured base for that `userPrincipalName`. It requires a single result and uses the returned DN as the Airflow user ID. Direct binds disable referral following. Choose a server and base that can resolve users and groups locally.
+
+Both modes require `group_search_base` and a matching role. Direct mode checks DN membership using the resolved DN. For `memberUid`, set `username_attr` to a trusted, unique directory attribute. Missing values grant no membership. An explicitly configured `user_search_filter` further restricts the identity lookup. Review any filter copied from search mode, especially if your directory lacks the referenced attributes.
+
+To verify a deployment, sign in with a mapped user, check the displayed name and team access, then confirm that a bad password and an unmapped account both fail. If the directory restricts self-service group reads, use search mode with a read-only service account.
+
 ### Branding & login hint (optional)
 
 ```ini
@@ -176,6 +216,11 @@ Restart the api-server after changes.
 # Variable: AIRFLOW__LDAP_AUTH_MANAGER__SERVER_URI
 #
 server_uri = ldaps://ldap1.example.com:636,ldaps://ldap2.example.com:636
+
+# Default search mode. For direct mode choose a template from the examples above.
+# Variables: AIRFLOW__LDAP_AUTH_MANAGER__BIND_MODE, AIRFLOW__LDAP_AUTH_MANAGER__BIND_DN_TEMPLATE
+bind_mode = search
+# bind_dn_template = uid={username},ou=users,dc=example,dc=com
 
 # Name of the Airflow Variable that contains the LDAP bind DN (service account).
 # The Variable is resolved through the configured Secrets Backend (e.g. Vault, AWS SM, etc.).
