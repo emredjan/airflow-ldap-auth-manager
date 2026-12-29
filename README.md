@@ -24,17 +24,31 @@ A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users a
 
 ## Installation
 
-Install into the active Airflow environment. Pin your deployed Airflow version and apply your deployment's constraints when needed. For example, on Airflow 3.4.1, install the published package with uv or pip.
+Activate the environment that runs Airflow and check its version with `airflow version`. This package requires `apache-airflow`, so pip or uv can install Airflow or change its version during dependency resolution. When installing or upgrading the auth manager, choose one of the following options and run the command for your installer.
+
+### Option 1 — Pin the installed Airflow version
+
+Replace `3.4.1` with the exact version reported by `airflow version`.
 
 ```sh
 uv pip install "apache-airflow==3.4.1" airflow-ldap-auth-manager
-```
-
-```sh
+# or
 python -m pip install "apache-airflow==3.4.1" airflow-ldap-auth-manager
 ```
 
-For unreleased changes, run `uv pip install "apache-airflow==3.4.1" .` from the checked-out source using the target virtual environment. For development, follow the [uv setup guide](DEVELOPMENT.md) in a separate checkout environment. The project's `uv sync` manages the full development environment and may remove unrelated packages.
+### Option 2 — Reuse the original constraints file
+
+Replace `/path/to/constraints.txt` with the exact file or URL used to install Airflow for this Airflow and Python version. Constraints only apply to packages they list. If the file does not pin `apache-airflow` to your installed version, add the explicit pin from option 1 to the command as well.
+
+```sh
+uv pip install -c /path/to/constraints.txt airflow-ldap-auth-manager
+# or
+python -m pip install -c /path/to/constraints.txt airflow-ldap-auth-manager
+```
+
+### Installing from source
+
+For unreleased changes, run the chosen command from the checkout, replacing `airflow-ldap-auth-manager` with `.` and keeping the pin or constraints. For development, follow the [uv setup guide](DEVELOPMENT.md) in a separate checkout environment. The project's `uv sync` manages the full development environment and may remove unrelated packages.
 
 ## Configure Airflow
 
