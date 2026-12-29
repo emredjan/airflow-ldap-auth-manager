@@ -1,0 +1,33 @@
+name: Airflow compatibility
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        airflow: ["3.1.0", "3.2.1", "3.3.2", "3.4.1"]
+        python: ["3.12"]
+        include:
+          - airflow: "3.1.8"
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install package and selected Airflow
+        env:
+          AIRFLOW_VERSION: ${{ matrix.airflow }}
+        run: |
+          if [[ "$AIRFLOW_VERSION" == "3.1.0" ]]; then
+            export PIP_CONSTRAINT=tests/constraints-3.1.0.txt
+          elif [[ "$AIRFLOW_VERSION" == "3.1.8" ]]; then
+            export PIP_CONSTRAINT=tests/constraints-3.1.8.txt
+          fi
+          python -m pip install . pytest "apache-airflow==$AIRFLOW_VERSION"
+          python -m pip check
+      - run: python -m pytest -q
