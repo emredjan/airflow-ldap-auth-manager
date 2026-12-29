@@ -1,9 +1,57 @@
 name: Airflow compatibility
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_version:
+        description: "Exact version to publish to PyPI from main (leave blank for tests only)"
+        type: string
+        required: false
+
 permissions:
   contents: read
+
+env:
+  UV_VERSION: "0.13.9"
+
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --locked
+      - run: uv run --locked ruff check src tests scripts
+      - run: uv run --locked ruff format --check src tests scripts
+      - run: uv run --locked pytest -q
+      - id: version
+        env:
+          REQUESTED: ${{ inputs.publish_version }}
+        run: |
+          version=$(uv version --short)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ -n "$REQUESTED" && ("$REQUESTED" != "$version" || "$GITHUB_REF" != refs/heads/main) ]]; then
+            echo "Publish from main with the project version $version."
+            exit 1
+          fi
+      - run: uv build
+      - run: uv run --locked python scripts/check_dist.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
   test:
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -16,18 +64,42 @@ jobs:
             python: "3.13"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         with:
-          python-version: ${{ matrix.python }}
-      - name: Install package and selected Airflow
+          version: ${{ env.UV_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - name: Test installed wheel
         env:
           AIRFLOW_VERSION: ${{ matrix.airflow }}
+          TEST_PYTHON: ${{ matrix.python }}
         run: |
-          if [[ "$AIRFLOW_VERSION" == "3.1.0" ]]; then
-            export PIP_CONSTRAINT=tests/constraints-3.1.0.txt
-          elif [[ "$AIRFLOW_VERSION" == "3.1.8" ]]; then
-            export PIP_CONSTRAINT=tests/constraints-3.1.8.txt
+          uv venv --python "$TEST_PYTHON"
+          constraints="tests/constraints-$AIRFLOW_VERSION.txt"
+          if [[ -f "$constraints" ]]; then
+            export UV_CONSTRAINT="$constraints"
           fi
-          python -m pip install . pytest "apache-airflow==$AIRFLOW_VERSION"
-          python -m pip check
-      - run: python -m pytest -q
+          uv pip install --group test dist/*.whl "apache-airflow==$AIRFLOW_VERSION"
+          uv pip check
+          .venv/bin/python -m pytest -q
+
+  publish:
+    needs: [build, test]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_version == needs.build.outputs.version
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist
+      - run: uv publish --trusted-publishing always dist/*.whl dist/*.tar.gz

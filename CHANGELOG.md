@@ -1,0 +1,29 @@
+# Changelog
+
+## 0.2.0
+
+### Upgrade notes
+
+- Requires Python 3.12 or newer and Apache Airflow 3.1 or newer within the 3.x series. The previous package metadata allowed Python versions that could not import the manager.
+- Existing sessions and API tokens use the old nested JWT format. Upgrade all API workers together, sign in again and replace stored tokens. Deploy configuration before restarting workers.
+- Logout now returns directly to login by default. Remove an explicit `logout_redirect = /` to avoid loading the signed-out dashboard.
+- Review team mappings and view permissions before upgrading. The [README](README.md) describes the access policy and Airflow 3.1.8 audience settings.
+
+### Authentication and authorization
+
+- Use Airflow's JWT issuance, validation, expiry handling and revocation where supported. Match the validator's audience on older releases that read different signing and validation settings. Reject tokens intended for another audience (#16).
+- Implement user ID and name for the identity endpoint and assigned-user checks (#9, #17). Use Airflow's batch checks for DAGs, pools, connections and variables, including variable imports and import error listings (#12, #15).
+- Add LDAP group mappings for teams and team-aware resource checks. Restrict global audit logs, unassociated import errors, global reparsing and DAG bundle views to admins.
+- Support JSON and CLI token requests, proxy path prefixes, scoped session cookies and safe same-origin redirects. Preserve configured logout destinations and clear legacy root cookies.
+
+### LDAP
+
+- Escape LDAP filter values, reject empty credentials and ambiguous search results, and apply StartTLS to user and service binds.
+- Close connections on success and failure and release pool references (#14). Bound connection and receive waits and move blocking LDAP calls off the API event loop.
+- Limit fetched user attributes and JWT group claims. Return a service unavailable response for directory outages.
+
+### Development and packaging
+
+- Manage dependencies with uv and a committed lockfile. Build with uv_build and read the runtime version from installed distribution metadata.
+- Add a five-version Airflow test matrix, regression tests with SQLite and simulated LDAP, and checks for packaged login assets and license files.
+- Add a [development and release guide](DEVELOPMENT.md), [compatibility review](COMPATIBILITY.md) and opt-in PyPI publishing with uv.

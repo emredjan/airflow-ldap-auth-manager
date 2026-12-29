@@ -304,3 +304,14 @@ def test_foreign_audience_rejected(manager, custom_audience):
     )
     with pytest.raises(jwt.InvalidAudienceError):
         asyncio.run(manager.get_user_from_token(foreign))
+
+
+def test_packaged_login_assets(client):
+    page = client.get("/auth/login")
+    for filename, media_type in [("style.css", "text/css"), ("airflow.svg", "image/svg+xml")]:
+        url = f"/auth/static/{filename}"
+        assert url in page.text
+        asset = client.get(url)
+        assert asset.status_code == 200
+        assert asset.headers["content-type"].startswith(media_type)
+        assert asset.content
