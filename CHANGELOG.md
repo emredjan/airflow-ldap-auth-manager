@@ -1,10 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-- Add optional direct LDAP DN and Active Directory UPN binds without a service account. Search mode remains the default. Thanks to [@dlebedev](https://github.com/dlebedev) for proposing direct bind in [#10](https://github.com/emredjan/airflow-ldap-auth-manager/pull/10).
+### Upgrade notes
 
-- Register the LDAP provider, auth manager and sensitive configuration metadata with Airflow. Restrict configuration access to admins and hide unavailable menu entries.
+- Configuration access now requires an admin account. Check scripts that read Airflow configuration before upgrading. Authenticated users can still load the UI through `/ui/config`.
+- Existing service-account deployments keep the default `bind_mode = search`. Before switching to [direct bind](README.md#direct-bind-without-a-service-account), verify that users can read their own directory entry and group memberships.
+
+### Authentication and provider integration
+
+- Add optional direct LDAP DN and Active Directory UPN binds without a service account. See [#23](https://github.com/emredjan/airflow-ldap-auth-manager/pull/23). Thanks to [@dlebedev](https://github.com/dlebedev) for proposing direct bind in [#10](https://github.com/emredjan/airflow-ldap-auth-manager/pull/10).
+
+- Register the LDAP provider, auth manager and sensitive configuration metadata with Airflow. Restrict configuration access to admins and hide unavailable menu entries ([#22](https://github.com/emredjan/airflow-ldap-auth-manager/pull/22)).
 - Reuse the service connection, streamline role checks and log only mapped groups. Thanks to [@jox-gh](https://github.com/jox-gh) for the proposals in [#13](https://github.com/emredjan/airflow-ldap-auth-manager/pull/13).
 
 ## 0.2.0

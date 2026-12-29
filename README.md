@@ -57,7 +57,9 @@ auth_manager = airflow_ldap_auth_manager.LdapAuthManager
 
 ### Upgrading and signing tokens
 
-**Plan for users to sign in again.** Tokens from the previous implementation have a nested user payload and are rejected. Upgrade all API servers together, clear old browser cookies and replace stored API tokens. Run Airflow's normal database migrations before starting upgraded servers.
+**Upgrading from 0.2.0 to 0.3.0.** Existing service accounts need no bind configuration changes. Review any integrations that read Airflow configuration with a viewer or editor account. They now require admin access. [Direct bind](#direct-bind-without-a-service-account) is optional.
+
+**Upgrading from before 0.2.0.** Tokens issued before 0.2.0 have a nested user payload and are rejected. Upgrade all API servers together, clear old browser cookies and replace stored API tokens. Run Airflow's normal database migrations before starting upgraded servers.
 
 Use the same strong signing key on all API servers, for example via `AIRFLOW__API_AUTH__JWT_SECRET` from a secret store. Airflow handles signing, validation, expiry and revocation. Leave audience and issuer options unset unless you need custom values.
 
@@ -94,7 +96,7 @@ LDAP group CNs match case-insensitively. The highest matching role wins. Unmappe
 | Editor | Viewer access plus writes Airflow identifies as DAG run operations. |
 | Admin | All resources and teams, including global audit logs, unassociated import errors, global reparsing and DAG bundle views. |
 
-**Permission change since 0.2.0.** Only admins can read or change Airflow configuration. The Config and DAG Bundles menu entries are hidden from viewers and editors where available. Endpoint checks also apply to direct API requests. Airflow's own configuration exposure settings still apply to admins. The UI bootstrap endpoint `/ui/config` remains available to authenticated users.
+**Permission change in 0.3.0.** Only admins can read or change Airflow configuration. The Config and DAG Bundles menu entries are hidden from viewers and editors where available. Endpoint checks also apply to direct API requests. Airflow's own configuration exposure settings still apply to admins. The UI bootstrap endpoint `/ui/config` remains available to authenticated users.
 
 The legacy backfill hook requires admin for writes. Newer Airflow routes using the DAG run hook follow editor permissions. For assigned human-in-the-loop tasks, use the user's LDAP DN as the Airflow user ID. Airflow also checks the task operation permission.
 
