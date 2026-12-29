@@ -34,6 +34,7 @@ def main():
     package = Path("src") / module
     files = [
         package / "__init__.py",
+        package / "provider.py",
         package / "ldap_auth_manager.py",
         package / "templates/ldap_login.html",
         package / "static/style.css",

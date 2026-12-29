@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Register the LDAP provider, auth manager and sensitive configuration metadata with Airflow. Restrict configuration access to admins and hide unavailable menu entries.
+- Reuse the service connection, streamline role checks and log only mapped groups. Thanks to [@jox-gh](https://github.com/jox-gh) for the proposals in [#13](https://github.com/emredjan/airflow-ldap-auth-manager/pull/13).
+
 ## 0.2.0
 
 ### Upgrade notes

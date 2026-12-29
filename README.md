@@ -38,7 +38,13 @@ For unreleased changes, run `uv pip install "apache-airflow==3.4.1" .` from the 
 
 ## Configure Airflow
 
-Changes needed in `airflow.cfg`:
+Install the package on each Airflow host. The `apache_airflow_provider` entry point advertises the auth manager and the `[ldap_auth_manager]` settings. Inspect the installed defaults with:
+
+```sh
+airflow config list --section ldap_auth_manager --defaults
+```
+
+Provider discovery does not select the manager or overwrite an existing configuration. Set the following in `airflow.cfg`. Service account credentials and Variable references are marked sensitive. Protect the file and limit access to configuration output.
 
 ### Enable the Auth Manager
 
@@ -87,6 +93,8 @@ LDAP group CNs match case-insensitively. The highest matching role wins. Unmappe
 | Viewer | Ordinary reads, including connections and variables. Grant only to trusted users. |
 | Editor | Viewer access plus writes Airflow identifies as DAG run operations. |
 | Admin | All resources and teams, including global audit logs, unassociated import errors, global reparsing and DAG bundle views. |
+
+**Permission change since 0.2.0.** Only admins can read or change Airflow configuration. The Config and DAG Bundles menu entries are hidden from viewers and editors where available. Endpoint checks also apply to direct API requests. Airflow's own configuration exposure settings still apply to admins. The UI bootstrap endpoint `/ui/config` remains available to authenticated users.
 
 The legacy backfill hook requires admin for writes. Newer Airflow routes using the DAG run hook follow editor permissions. For assigned human-in-the-loop tasks, use the user's LDAP DN as the Airflow user ID. Airflow also checks the task operation permission.
 
@@ -322,7 +330,9 @@ If you see 404 Not Found for `/auth/static/...`, ensure the StaticFiles mount pa
 
 If `debug_logging = true` in config:
 
-After successful bind, the manager logs which LDAP server was selected from the pool, e.g.:
+Search mode keeps one service connection for user and group lookup and verifies the password on a separate connection. Both are closed after each attempt. Login diagnostics include only group CNs configured for a role or team. Usernames and mapped group names may still be sensitive.
+
+Example of a service connection log:
 
 ```log
 LDAP bound to ldaps://ldap2.example.com:636 (pool_strategy=ROUND_ROBIN, start_tls=False)

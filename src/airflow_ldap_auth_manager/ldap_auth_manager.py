@@ -44,6 +44,8 @@ from ldap3.core.exceptions import LDAPBindError, LDAPException
 from ldap3.utils.conv import escape_filter_chars
 from starlette.concurrency import run_in_threadpool
 
+from .provider import SUPPORT_TIP, USER_FILTER
+
 log = logging.getLogger("airflow.auth.ldap")
 
 
@@ -135,7 +137,7 @@ class LdapClient:
         self._user_filter_tpl = conf.get(
             "ldap_auth_manager",
             "user_search_filter",
-            fallback="(|(uid={username})(sAMAccountName={username})(mail={username}))",
+            fallback=USER_FILTER,
         )
         self._group_base = conf.get("ldap_auth_manager", "group_search_base", fallback=None)
         self._group_member_attr = conf.get("ldap_auth_manager", "group_member_attr", fallback="member")
@@ -211,80 +213,58 @@ class LdapClient:
             except (LDAPException, OSError) as e:
                 log.warning(f"LDAP whoami not available: {e!r}")
 
-    def authenticate(self, username: str, password: str) -> AuthenticatedUserData | None:
-        """Authenticate a user by binding with their DN and password."""
-        if not username or not password:
-            return None
-        safe_username = escape_filter_chars(username)
-        with self._service_conn() as svc:
-            flt = self._user_filter_tpl.format(username=safe_username)
-            entry = None
-            for base in self._user_bases:
-                if svc.search(
-                    search_base=base,
-                    search_filter=flt,
-                    search_scope=SUBTREE,
-                    attributes=[self._username_attr, self._email_attr],
-                ):
-                    if len(svc.entries) != 1:
-                        return None
-                    entry = svc.entries[0]
-                    break
+    def _find_user(self, conn, username):
+        query = self._user_filter_tpl.format(username=escape_filter_chars(username))
+        for base in self._user_bases:
+            if conn.search(
+                search_base=base,
+                search_filter=query,
+                search_scope=SUBTREE,
+                attributes=[self._username_attr, self._email_attr],
+            ):
+                return conn.entries[0] if len(conn.entries) == 1 else None
+        return None
 
-            if not entry:
-                return None
+    def _groups(self, conn, dn, username):
+        if not self._group_base:
+            return []
+        attr = self._group_member_attr
+        query = f"(|({attr}={escape_filter_chars(dn)})({attr}={escape_filter_chars(username)}))"
+        if not conn.search(
+            search_base=self._group_base, search_filter=query, search_scope=SUBTREE, attributes=["cn"]
+        ):
+            return []
+        return [str(entry.cn) for entry in conn.entries]
 
-            user_dn = entry.entry_dn
-            attrs = entry.entry_attributes_as_dict
+    def _user_data(self, conn, entry, username) -> AuthenticatedUserData:
+        attrs = entry.entry_attributes_as_dict
 
-        if self._debug_logging:
-            log.info(f"LDAP user search matched base={base!r} dn={user_dn!r}")
-
-        try:
-            with self._connection(user_dn, password):
-                pass
-        except LDAPBindError:
-            return None
-
-        groups: list[str] = []
-        if self._group_base:
-            with self._service_conn() as svc2:
-                member_attr = self._group_member_attr
-                # Some directories store either the DN or the username in the member attribute,
-                # so we query for both forms in a single OR filter.
-                member_filters = [
-                    f"({member_attr}={escape_filter_chars(user_dn)})",
-                    f"({member_attr}={safe_username})",
-                ]
-                flt = f"(|{''.join(member_filters)})"
-                svc2.search(
-                    search_base=self._group_base,
-                    search_filter=flt,
-                    search_scope=SUBTREE,
-                    attributes=["cn"],
-                )
-                for e in svc2.entries:
-                    groups.append(str(e.cn))
-
-        username_attr = attrs.get(self._username_attr)
-        if isinstance(username_attr, list):
-            norm_username = username_attr[0] if username_attr else username
-        else:
-            norm_username = username_attr or username
-
-        email_attr = attrs.get(self._email_attr)
-        if isinstance(email_attr, list):
-            email = email_attr[0] if email_attr else None
-        else:
-            email = email_attr
+        def first(key):
+            value = attrs.get(key)
+            return (value[0] if value else None) if isinstance(value, list) else value
 
         return {
-            "dn": user_dn,
+            "dn": entry.entry_dn,
             "attrs": attrs,
-            "username": norm_username,
-            "email": email,
-            "groups": groups,
+            "username": first(self._username_attr) or username,
+            "email": first(self._email_attr),
+            "groups": self._groups(conn, entry.entry_dn, username),
         }
+
+    def authenticate(self, username: str, password: str) -> AuthenticatedUserData | None:
+        """Keep the service bind for both searches, verifying the password separately."""
+        if not username or not password:
+            return None
+        with self._service_conn() as svc:
+            entry = self._find_user(svc, username)
+            if entry is None:
+                return None
+            try:
+                with self._connection(entry.entry_dn, password):
+                    pass
+            except LDAPBindError:
+                return None
+            return self._user_data(svc, entry, username)
 
 
 # -----------------------------
@@ -320,6 +300,9 @@ class Policy:
         """Return the configured group list for ``option`` lowered for easy matching."""
         raw_value = conf.get("ldap_auth_manager", option, fallback="")
         return {group.lower() for group in _csv_to_set(raw_value)}
+
+    def relevant_groups(self, groups: Iterable[str]) -> list[str]:
+        return [g for g in groups if g.lower() in self.token_groups]
 
     def role_for(self, groups: Iterable[str]) -> Role:
         """Return the highest Role allowed by the supplied group memberships."""
@@ -406,7 +389,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             "sub": user.user_id,
             "username": user.username,
             "email": user.email,
-            "groups": [g for g in user.groups if g.lower() in self._policy.token_groups],
+            "groups": self._policy.relevant_groups(user.groups),
         }
 
     @override
@@ -441,9 +424,15 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
 
     # --- Menu filtering ---
     def filter_authorized_menu_items(self, menu_items, *, user: LdapUser):
-        """Return the menu unchanged; permissions are enforced per endpoint."""
-        # Everyone can see the whole menu; the endpoints themselves enforce write restrictions.
-        return list(menu_items or [])
+        """Hide admin-only destinations. Endpoint checks remain authoritative."""
+        role = self._policy.role_for(user.groups) if user else Role.NONE
+        if role == Role.NONE:
+            return []
+        return [
+            item
+            for item in menu_items or []
+            if role == Role.ADMIN or item.name not in {"CONFIG", "DAG_BUNDLES"}
+        ]
 
     # --- Authorization surface ---
     def _norm_method(self, method) -> str:
@@ -456,63 +445,29 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
             return str(value).upper()
         return str(method).upper()
 
-    def _is_dag_run_scoped(self, write_scope: str | None, access_entity: rd.DagAccessEntity | None) -> bool:
-        """Return ``True`` when the request targets DAG run level operations."""
-
-        if write_scope == "dag_run":
-            return True
-
-        if access_entity is None:
-            return False
-
-        name = getattr(access_entity, "name", access_entity)
-        return str(name).upper() in {"DAG_RUN", "DAGRUN", "RUN"}
-
     def _is_authorized(
         self,
         *,
         method: ResourceMethod | str,
         user: LdapUser,
         access_entity: rd.DagAccessEntity | None = None,
-        write_scope: str | None = None,
     ) -> bool:
-        """
-        Central authorization rule-set.
-
-        Rules:
-        - GET -> Viewer+
-        - Non-GET:
-            - If write_scope == "dag_run" (or DagAccessEntity.DAG_RUN), Editor+
-            - Else Admin only
-        """
         if not user:
             return False
-
         role = self._policy.role_for(user.groups)
-        if role == Role.NONE:
-            return False  # deny outright
-
-        m = self._norm_method(method)
-
-        # Always allow reads
-        if m == "GET":
-            return self._policy.at_least(user.groups, Role.VIEWER)
-
-        # Non-GET (write-ish)
-        # Detect dag-run scoped writes either via explicit marker or DagAccessEntity
-        if self._is_dag_run_scoped(write_scope, access_entity):
-            return self._policy.at_least(user.groups, Role.EDITOR)
-
-        # Everything else requires full admin
-        return self._policy.at_least(user.groups, Role.ADMIN)
+        if self._norm_method(method) == "GET":
+            return role >= Role.VIEWER
+        entity = getattr(access_entity, "name", access_entity)
+        if str(entity).upper() in {"DAG_RUN", "DAGRUN", "RUN"}:
+            return role >= Role.EDITOR
+        return role == Role.ADMIN
 
     @override
     def is_authorized_configuration(
         self, *, method: ResourceMethod, user: LdapUser, details: rd.ConfigurationDetails | None = None
     ) -> bool:
-        """Allow configuration access for admins, read-only for others."""
-        # Configuration changes are admin-only; reads are fine for all.
-        return self._is_authorized(method=method, user=user)
+        """Restrict configuration reads and writes to administrators."""
+        return bool(user and self._policy.is_admin(user.groups))
 
     @override
     def is_authorized_connection(
@@ -561,7 +516,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
     ) -> bool:
         """Require admin access for disruptive backfill operations."""
         # Backfills are disruptive -> admin-only for writes; reads for all
-        return self._is_authorized(method=method, user=user, write_scope=None)
+        return self._is_authorized(method=method, user=user)
 
     @override
     def is_authorized_dag(
@@ -576,7 +531,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
         # Let editor write only when the operation targets DAG RUNs
         if not user or not self._team_allowed(user, getattr(details, "team_name", None)):
             return False
-        return self._is_authorized(method=method, user=user, access_entity=access_entity, write_scope=None)
+        return self._is_authorized(method=method, user=user, access_entity=access_entity)
 
     @override
     def is_authorized_view(self, *, access_view: rd.AccessView, user: LdapUser, team_name=None) -> bool:
@@ -610,9 +565,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
 
         instance_name = conf.get("api", "instance_name", fallback="Airflow")
         login_tip = conf.get("ldap_auth_manager", "login_tip", fallback="")
-        support_tip = conf.get(
-            "ldap_auth_manager", "support_tip", fallback="Having issues? Contact your admin."
-        )
+        support_tip = conf.get("ldap_auth_manager", "support_tip", fallback=SUPPORT_TIP)
 
         jinja_env.globals.update(
             auth_prefix=prefix, instance_name=instance_name, login_tip=login_tip, support_tip=support_tip
@@ -697,7 +650,7 @@ class LdapAuthManager(BaseAuthManager[LdapUser]):
                 user_id=info["dn"],  # type: ignore
                 username=info.get("username"),
                 email=info.get("email"),
-                groups=info.get("groups", []),
+                groups=self._policy.relevant_groups(info.get("groups", [])),
             )
 
             role = self._policy.role_for(user.groups)
