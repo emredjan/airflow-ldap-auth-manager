@@ -33,6 +33,8 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader
 from ldap3 import (
     ALL,
+    BASE,
+    DEREF_NEVER,
     ROUND_ROBIN,
     SUBTREE,
     Connection,
@@ -41,7 +43,9 @@ from ldap3 import (
     Tls,
 )
 from ldap3.core.exceptions import LDAPBindError, LDAPException
+from ldap3.core.results import RESULT_SUCCESS
 from ldap3.utils.conv import escape_filter_chars
+from ldap3.utils.dn import escape_rdn, parse_dn
 from starlette.concurrency import run_in_threadpool
 
 from .provider import SUPPORT_TIP, USER_FILTER
@@ -126,20 +130,24 @@ class LdapClient:
         """Initialise server pool and cached configuration values."""
         uris = [uri.strip() for uri in conf.get("ldap_auth_manager", "server_uri").split(",")]
 
-        self._bind_dn = _get_sensitive("ldap_auth_manager", "bind_dn")
-        self._bind_pw = _get_sensitive("ldap_auth_manager", "bind_password")
+        mode = conf.get("ldap_auth_manager", "bind_mode", fallback="search").strip().lower()
+        if mode not in {"search", "direct"}:
+            raise ValueError("ldap_auth_manager.bind_mode must be search or direct")
+        self._direct = mode == "direct"
+        self._user_bases = _listify_bases(conf.get("ldap_auth_manager", "user_search_base", fallback=""))
+        self._user_filter_tpl = conf.get("ldap_auth_manager", "user_search_filter", fallback=None)
+        if self._direct:
+            self._configure_direct()
+        else:
+            if not self._user_bases:
+                raise ValueError("ldap_auth_manager.user_search_base must be set to at least one DN")
+            self._user_filter_tpl = self._user_filter_tpl or USER_FILTER
+            self._bind_dn = _get_sensitive("ldap_auth_manager", "bind_dn")
+            self._bind_pw = _get_sensitive("ldap_auth_manager", "bind_password")
 
-        bases_raw = conf.get("ldap_auth_manager", "user_search_base", fallback="")  # can be 1 or many
-        self._user_bases = _listify_bases(bases_raw)
-        if not self._user_bases:
-            raise ValueError("ldap_auth_manager.user_search_base must be set to at least one DN")
-
-        self._user_filter_tpl = conf.get(
-            "ldap_auth_manager",
-            "user_search_filter",
-            fallback=USER_FILTER,
-        )
         self._group_base = conf.get("ldap_auth_manager", "group_search_base", fallback=None)
+        if self._direct and not self._group_base:
+            raise ValueError("Direct bind requires group_search_base for role mapping")
         self._group_member_attr = conf.get("ldap_auth_manager", "group_member_attr", fallback="member")
         self._username_attr = conf.get("ldap_auth_manager", "username_attr", fallback="uid")
         self._email_attr = conf.get("ldap_auth_manager", "email_attr", fallback="mail")
@@ -161,13 +169,37 @@ class LdapClient:
 
         self._servers = ServerPool(servers, pool_strategy=ROUND_ROBIN, active=1)
 
+    def _configure_direct(self):
+        template = conf.get("ldap_auth_manager", "bind_dn_template", fallback="").strip()
+        self._upn = bool(re.fullmatch(r"\{username\}@[A-Za-z0-9][A-Za-z0-9.-]*", template))
+        if self._upn:
+            if len(self._user_bases) != 1:
+                raise ValueError("Direct UPN bind requires exactly one user_search_base")
+        elif re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*=\{username\},[^{}]+", template):
+            try:
+                parse_dn(template.format(username="example"))
+            except LDAPException as exc:
+                raise ValueError("Invalid DN in bind_dn_template") from exc
+        else:
+            raise ValueError(
+                "bind_dn_template must be a DN like uid={username},dc=example or a UPN like {username}@example.com"
+            )
+        self._bind_template = template
+
     @contextmanager
     def _connection(self, dn, password):
         # ldap3 restores the original bound state on context exit. Own the
         # connection before binding so even a failed StartTLS/bind is cleaned up.
         if self._start_tls and any(s.ssl for s in self._servers.servers):
             raise ValueError("start_tls=true requires ldap:// servers")
-        conn = Connection(self._servers, user=dn, password=password, auto_bind=False, receive_timeout=15)
+        conn = Connection(
+            self._servers,
+            user=dn,
+            password=password,
+            auto_bind=False,
+            auto_referrals=not self._direct,
+            receive_timeout=15,
+        )
         try:
             if self._start_tls and not conn.start_tls():
                 raise ConnectionError("LDAP StartTLS failed")
@@ -229,10 +261,19 @@ class LdapClient:
         if not self._group_base:
             return []
         attr = self._group_member_attr
-        query = f"(|({attr}={escape_filter_chars(dn)})({attr}={escape_filter_chars(username)}))"
+        if self._direct:
+            # Never grant membership based on an unverified login alias.
+            member = username if attr.lower() == "memberuid" else dn
+            if not member:
+                return []
+            query = f"({attr}={escape_filter_chars(member)})"
+        else:
+            query = f"(|({attr}={escape_filter_chars(dn)})({attr}={escape_filter_chars(username)}))"
         if not conn.search(
             search_base=self._group_base, search_filter=query, search_scope=SUBTREE, attributes=["cn"]
         ):
+            return []
+        if self._direct and conn.result.get("result") != RESULT_SUCCESS:
             return []
         return [str(entry.cn) for entry in conn.entries]
 
@@ -243,18 +284,60 @@ class LdapClient:
             value = attrs.get(key)
             return (value[0] if value else None) if isinstance(value, list) else value
 
+        canonical_name = first(self._username_attr)
         return {
             "dn": entry.entry_dn,
             "attrs": attrs,
-            "username": first(self._username_attr) or username,
+            "username": canonical_name or username,
             "email": first(self._email_attr),
-            "groups": self._groups(conn, entry.entry_dn, username),
+            "groups": self._groups(conn, entry.entry_dn, canonical_name if self._direct else username),
         }
 
+    def _authenticate_direct(self, username, password) -> AuthenticatedUserData | None:
+        """Resolve exactly the bound identity before checking group membership."""
+        if not username.strip() or any(ord(char) < 32 for char in username):
+            return None
+        if self._upn:
+            if any(char in username for char in "@\\/=") or username != username.strip():
+                return None
+            principal = self._bind_template.format(username=username)
+            base, scope = self._user_bases[0], SUBTREE
+            query = f"(userPrincipalName={escape_filter_chars(principal)})"
+        else:
+            principal = self._bind_template.format(username=escape_rdn(username))
+            base, scope = principal, BASE
+            query = "(objectClass=*)"
+
+        # A site filter may further restrict the lookup, never broaden it.
+        if self._user_filter_tpl:
+            restriction = self._user_filter_tpl.format(username=escape_filter_chars(username))
+            query = f"(&{query}{restriction})"
+        try:
+            with self._connection(principal, password) as conn:
+                if not conn.search(
+                    search_base=base,
+                    search_scope=scope,
+                    search_filter=query,
+                    attributes=[self._username_attr, self._email_attr],
+                    dereference_aliases=DEREF_NEVER,
+                    size_limit=2,
+                ):
+                    return None
+                if conn.result.get("result") != RESULT_SUCCESS:
+                    return None
+                entries = conn.entries
+                if len(entries) != 1 or not entries[0].entry_dn:
+                    return None
+                return self._user_data(conn, entries[0], username)
+        except LDAPBindError:
+            return None
+
     def authenticate(self, username: str, password: str) -> AuthenticatedUserData | None:
-        """Keep the service bind for both searches, verifying the password separately."""
+        """Direct mode never reads service credentials or falls back to search mode."""
         if not username or not password:
             return None
+        if self._direct:
+            return self._authenticate_direct(username, password)
         with self._service_conn() as svc:
             entry = self._find_user(svc, username)
             if entry is None:
