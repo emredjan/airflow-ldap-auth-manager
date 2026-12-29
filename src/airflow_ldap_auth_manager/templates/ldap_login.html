@@ -4,14 +4,14 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>{{ instance_name | e }} · Sign in</title>
-  <link rel="icon" href="/static/pin_32.png"/>
-  <link rel="stylesheet" href="/auth/static/style.css"/>
+  <link rel="icon" href="{{ auth_prefix }}/static/airflow.svg"/>
+  <link rel="stylesheet" href="{{ auth_prefix }}/static/style.css"/>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
       <div class="brand">
-        <img src="/auth/static/airflow.svg" alt="Airflow" class="logo"/>
+        <img src="{{ auth_prefix }}/static/airflow.svg" alt="Airflow" class="logo"/>
         <h1>{{ instance_name | e }}</h1>
       </div>
       <h2>Sign in</h2>
@@ -19,7 +19,7 @@
 
       {% if error %}<div class="error">{{ error }}</div>{% endif %}
 
-      <form method="post" action="/auth/token">
+      <form method="post" action="{{ auth_prefix }}/token">
         <input type="hidden" name="next" value="{{ next | e }}"/>
         <div class="row">
           <label for="username">Username</label>

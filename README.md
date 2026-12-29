@@ -1,6 +1,3 @@
-> [!NOTE]
-> The code in this repository is written with the help of AI (specifically, ChatGPT 5), including this README (lazy, I know). Although I tried my best to streamline and validate most of it, there may still be some intricacies that need to be sorted out.
-
 # Airflow LDAP Auth Manager
 
 A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users against **LDAP/Active Directory** and maps LDAP groups to Airflow roles (**admin / editor / viewer**). It supports redundant LDAP servers, secure transport (LDAPS or StartTLS), and secret indirection for bind credentials via Airflow’s **Secrets Backend** (Variables).
@@ -16,11 +13,6 @@ A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users a
 - **Simple login UI** with configurable instance name and login tip
 - **Helpful logging:** logs which LDAP server the connection bound to
 
-## To-do
-
-- [x] Extend the user & group search base config items to allow multiple entries (or LDAP `OR` syntax)
-- [x] Package this and upload to pypi
-
 ## Requirements
 
 - **Python:** 3.12+
@@ -30,19 +22,21 @@ A drop-in **Auth Manager** for **Apache Airflow 3.x** that authenticates users a
 
 ## Installation
 
+Pin the Airflow version already deployed when adding the manager. Use your deployment's constraints file for reproducible dependencies. The [compatibility notes](COMPATIBILITY.md) cover the test matrix and issue review. Install from source to use the changes on this branch before release.
+
 Install from PyPi into the environment where Airflow is installed:
 
 ```shell
-pip install airflow-ldap-auth-manager
+python -m pip install "apache-airflow==$(airflow version)" airflow-ldap-auth-manager
 ```
 
 
 Or install after cloning the project:
 
 ```shell
-git clone <repo url>
+git clone https://github.com/emredjan/airflow-ldap-auth-manager.git
 cd airflow-ldap-auth-manager
-pip install .
+python -m pip install "apache-airflow==$(airflow version)" .
 ```
 
 ## Configure Airflow
@@ -58,15 +52,37 @@ auth_manager = airflow_ldap_auth_manager.LdapAuthManager
 ```
 
 
-### Make sure JWT settings are configured correctly
+### Upgrading and signing tokens
+
+**Plan for users to sign in again.** Tokens from the previous implementation have a nested user payload and are rejected. Upgrade all API servers together, clear old browser cookies and replace stored API tokens. Run Airflow's normal database migrations before starting upgraded servers.
+
+Use the same strong signing key on all API servers, for example via `AIRFLOW__API_AUTH__JWT_SECRET` from a secret store. Airflow handles signing, validation, expiry and revocation. Leave audience and issuer options unset unless you need custom values. On older releases such as 3.1.0, set a custom audience identically in both `[api]` and `[api_auth]`. On 3.4.1 use `[api_auth]`.
+
+### Access policy
+
+LDAP group CNs match case-insensitively. The highest matching role wins. Unmapped users cannot sign in. No FAB Security pages or local role database are installed.
+
+| Role | Access |
+| --- | --- |
+| Viewer | Ordinary reads, including connections and variables. Grant only to trusted users. |
+| Editor | Viewer access plus writes Airflow identifies as DAG run operations. |
+| Admin | All resources and teams, including global audit logs, unassociated import errors, global reparsing and DAG bundle views. |
+
+The legacy backfill hook requires admin for writes. Newer Airflow routes using the DAG run hook follow editor permissions. For assigned human-in-the-loop tasks, use the user's LDAP DN as the Airflow user ID. Airflow also checks the task operation permission.
+
+For multi-team deployments, add a JSON mapping under `[ldap_auth_manager]` and create matching Airflow teams. Team names are case-sensitive. For example, a viewer in `engineering` can read resources assigned to `blue`.
 
 ```ini
-[api_auth]
-jwt_secret = # Needs to be set
-jwt_algorithm = # Either leave empty, or make sure consistent across all machines
-jwt_audience = # Either leave empty, or make sure consistent across all machines
-jwt_issuer = # Either leave empty, or make sure consistent across all machines
+team_groups = {"blue": ["engineering"], "green": ["analytics", "finance"]}
 ```
+
+Membership alone grants no role. Non-admins need a matching group for named teams on DAGs, pools, variables, connections and team-aware views. An omitted mapping denies them access to named teams. Checks without a team use the global role. Airflow determines which operations supply team information.
+
+### Login and API clients
+
+Post JSON containing `username` and `password` to `/auth/token` or `/auth/token/cli`. Use the returned `access_token` as a bearer token. The CLI endpoint uses `jwt_cli_expiration_time`. Browser forms get a redirect and a session cookie with a lifetime matching the JWT. Configure `[api] base_url` for a proxy prefix and forward the original HTTPS scheme.
+
+Only mapped groups are stored in the signed token. Group membership is a snapshot at login. Changing LDAP membership does not immediately invalidate tokens. Use appropriate token lifetimes and revoke sessions where supported. On 3.1.0 logout clears the browser cookie and existing bearer tokens remain valid until expiry.
 
 ### LDAP settings
 
@@ -95,7 +111,7 @@ logout_redirect = /
 debug_logging = false
 ```
 
-Environment variable overrides are supported in the standard Airflow fashion, e.g.:`
+Environment variable overrides are supported in the standard Airflow fashion, for example
 
 `AIRFLOW__LDAP_AUTH_MANAGER__BIND_DN_SECRET=api_server/ldap_auth_manager/bind_dn`
 
@@ -189,7 +205,7 @@ group_search_base = OU=Groups,DC=company_name
 group_member_attr = member
 
 # Comma-separated list of groups that grant the Airflow "admin" role.
-# Values can be group CNs or full DNs under group_search_base (matching is case-insensitive).
+# Values can be group CNs under group_search_base (matching is case-insensitive).
 #
 # Variable: AIRFLOW__LDAP_AUTH_MANAGER__ADMIN_GROUPS
 #
@@ -298,7 +314,7 @@ Optionally, it can log the authenticated identity via the LDAP `whoami` extended
 
 - **Choose one TLS mode:** either `ldaps://...` or `ldap://` with `start_tls=true`. Mixing them is discouraged.
 - Keep `verify_ssl = true` in production and ensure your trust store contains the issuing CA(s).
-- Bind credentials should preferrably be supplied via `*_secret` indirection (Variables → Secrets Backend), not plaintext.
+- Bind credentials should preferably be supplied via `*_secret` indirection (Variables → Secrets Backend), not plaintext.
 
 ## Troubleshooting
 

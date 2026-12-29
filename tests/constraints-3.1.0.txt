@@ -1,0 +1,3 @@
+structlog==25.4.0
+fastapi==0.119.1
+PyJWT==2.10.1
